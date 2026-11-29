@@ -8,6 +8,9 @@ jobs:
   deploy:
     name: Deploy → app.tetapi.dev
     runs-on: ubuntu-latest
+    env:
+      # Origin host comes from a repo secret, never from the repo (5.27).
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,7 +33,8 @@ jobs:
           mkdir -p ~/.ssh
           echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/tetapi_ed25519
           chmod 600 ~/.ssh/tetapi_ed25519
-          ssh-keyscan -H 164.90.235.66 >> ~/.ssh/known_hosts
+          test -n "$DEPLOY_HOST" || { echo "DEPLOY_HOST secret is not set" >&2; exit 1; }
+          ssh-keyscan -H $DEPLOY_HOST >> ~/.ssh/known_hosts
 
       - name: Sync Next.js standalone
         run: |
@@ -50,22 +54,22 @@ jobs:
           # this repo IS the app root, standalone output is flat — reconstruct
           # the same on-disk layout by rsyncing one level deeper instead of
           # changing the systemd unit.
-          ssh -i ~/.ssh/tetapi_ed25519 root@164.90.235.66 \
+          ssh -i ~/.ssh/tetapi_ed25519 root@$DEPLOY_HOST \
             "mkdir -p /opt/tetapi/web/web"
 
           rsync -az --chown=root:root -e "ssh -i ~/.ssh/tetapi_ed25519" \
             --delete --exclude='cache' \
-            .next/standalone/ root@164.90.235.66:/opt/tetapi/web/web/
+            .next/standalone/ root@$DEPLOY_HOST:/opt/tetapi/web/web/
 
-          ssh -i ~/.ssh/tetapi_ed25519 root@164.90.235.66 \
+          ssh -i ~/.ssh/tetapi_ed25519 root@$DEPLOY_HOST \
             "mkdir -p /opt/tetapi/web/web/.next/static"
 
           rsync -az --chown=root:root -e "ssh -i ~/.ssh/tetapi_ed25519" \
             --delete \
-            .next/static/ root@164.90.235.66:/opt/tetapi/web/web/.next/static/
+            .next/static/ root@$DEPLOY_HOST:/opt/tetapi/web/web/.next/static/
 
           rsync -az --chown=root:root -e "ssh -i ~/.ssh/tetapi_ed25519" \
-            .next/server/ root@164.90.235.66:/opt/tetapi/web/web/.next/server/
+            .next/server/ root@$DEPLOY_HOST:/opt/tetapi/web/web/.next/server/
 
       # app-paths-manifest.json is no longer hardcoded here (3.17) — the
       # "Sync Next.js standalone" step above already rsyncs the real one
@@ -75,7 +79,7 @@ jobs:
       # (3.12, 1.20-web) this replaced.
       - name: Patch standalone output + restart
         run: |
-          ssh -i ~/.ssh/tetapi_ed25519 root@164.90.235.66 bash << 'REMOTE'
+          ssh -i ~/.ssh/tetapi_ed25519 root@$DEPLOY_HOST bash << 'REMOTE'
           set -e
           NEXT="/opt/tetapi/web/web/.next"
 
