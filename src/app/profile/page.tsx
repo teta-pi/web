@@ -48,6 +48,19 @@ const isServerBlock = (id: string) => !id.startsWith("block-");
 // `block-N` blocks have no row to reorder yet.
 let dragSnapshot: ProfileBlock[] | null = null;
 
+// 1.36c (6.8 QA): block writes used to fail silently — `.catch(() => {})` on
+// PATCH/DELETE, a quiet revert on reorder, and an empty list on a failed
+// load — so the owner saw a state the server didn't have. Module-level
+// helpers can't touch React state, so they announce failures on a DOM event
+// and StatementLedger renders them as a dismissible banner.
+const BLOCK_ERROR_EVENT = "teta:block-error";
+function notifyBlockError(message: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(BLOCK_ERROR_EVENT, { detail: message }));
+}
+function blockErrorText(err: unknown, what: string): string {
+  return err instanceof Error && err.message ? `${what}: ${err.message}` : what;
+}
+
 // Persist the current block order to the backend. Sends only server-side block
 // ids (the endpoint assigns each its array index as `order`); on failure the
 // pre-drag order is restored so the UI never lies about what was saved.
@@ -60,7 +73,10 @@ function persistBlockOrder(token: string | null) {
   if (!changed) return;
   const ids = after.map((b) => b.id).filter(isServerBlock);
   if (!token || ids.length < 2) return;
-  blockApi.reorder(ids, token).catch(() => useProfileStore.getState().setBlocks(snapshot));
+  blockApi.reorder(ids, token).catch((err) => {
+    useProfileStore.getState().setBlocks(snapshot);
+    notifyBlockError(blockErrorText(err, "Couldn't save the new order — it was put back"));
+  });
 }
 
 // Debounced per-block PATCH. Flushes the latest title/desc from the store so
@@ -75,7 +91,9 @@ function scheduleBlockSave(blockId: string, token: string | null) {
       blockSaveTimers.delete(blockId);
       const b = useProfileStore.getState().blocks.find((x) => x.id === blockId);
       if (!b) return;
-      blockApi.update(blockId, { title: b.title, description: b.desc }, token).catch(() => {});
+      blockApi.update(blockId, { title: b.title, description: b.desc }, token).catch((err) =>
+        notifyBlockError(blockErrorText(err, `Couldn't save "${b.title || "untitled block"}"`))
+      );
     }, 600)
   );
 }
@@ -814,20 +832,32 @@ function StatementLedger({
   const blockCount = store.blocks.length;
   useEffect(() => { setLimit((l) => (l && blockCount < l.used ? null : l)); }, [blockCount]);
 
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const on = (e: Event) => setError((e as CustomEvent<string>).detail);
+    window.addEventListener(BLOCK_ERROR_EVENT, on);
+    return () => window.removeEventListener(BLOCK_ERROR_EVENT, on);
+  }, []);
+
   // Persist the new block up front so it has a real id (needed for media upload).
+  // A saved entity never gets a local-only "phantom" block any more: 402 →
+  // the limit tile, any other failure → the error banner, nothing added.
+  // Local drafts remain only for the not-yet-saved onboarding state (no
+  // businessId/token), where there is no server to write to yet.
   const handleAddBlock = async () => {
     if (store.businessId && token) {
+      setError(null);
       try {
         const created = await blockApi.add(store.businessId, "", undefined, token, store.blocks.length);
         const mapped = mapServerBlock(created);
         store.addBlock(mapped);
         setEditingBlockId(mapped.id);
-        return;
       } catch (err) {
         const over = blockLimitOf(err);
-        if (over) { setLimit(over); return; }
-        // fall through to a local-only block if the API is unreachable
+        if (over) setLimit(over);
+        else setError(blockErrorText(err, "Couldn't add a block"));
       }
+      return;
     }
     store.addBlock();
     const blocks = useProfileStore.getState().blocks;
@@ -837,6 +867,12 @@ function StatementLedger({
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: m ? "repeat(2,1fr)" : "repeat(4,1fr)", gap: 10, padding: m ? "0 16px 18px" : "0 34px 34px" }}>
+      {error && (
+        <div role="alert" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 14px", border: `1px solid ${GR_ORANGE}`, background: "#fff", fontSize: 13, color: GR_ORANGE }}>
+          <span>{error}</span>
+          <span onClick={() => setError(null)} style={{ cursor: "pointer", fontFamily: GR_MONO_FONT, fontSize: 12, color: GR_MUTED }} aria-label="Dismiss">✕</span>
+        </div>
+      )}
       {visible.map(({ block, index }) => (
         <StatementTile
           key={block.id}
@@ -973,7 +1009,12 @@ export default function ProfilePage() {
     (async () => {
       const [biz, blocks] = await Promise.all([
         businessApi.get(businessId, ownerToken).catch(() => null),
-        blockApi.list(businessId, ownerToken).catch(() => [] as Block[]),
+        blockApi.list(businessId, ownerToken).catch((err) => {
+          // Still render (empty), but say so — an empty grid must not look
+          // like "you have no blocks" when the load actually failed.
+          notifyBlockError(blockErrorText(err, "Couldn't load your blocks — reload to try again"));
+          return [] as Block[];
+        }),
       ]);
       if (cancelled) return;
       if (biz) {
@@ -1896,6 +1937,7 @@ function BlockEditPanel({
   const sharedToken = useAuthStore((s) => s.token);
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState(false);
   const token = sharedToken ?? store.authToken ?? (typeof window !== "undefined" ? localStorage.getItem("auth_token") : null);
 
   const handleFileUpload = useCallback(
@@ -1942,10 +1984,24 @@ function BlockEditPanel({
 
   if (!block) return null;
 
-  const removeBlock = () => {
+  // 1.36c: delete on the server FIRST and only then drop it from the grid.
+  // Previously the DELETE's failure was swallowed, so the block vanished here
+  // but stayed on the server (still counted against the allowance and back
+  // on the next reload).
+  const removeBlock = async () => {
+    if (removing) return;
     clearTimeout(blockSaveTimers.get(block.id));
     blockSaveTimers.delete(block.id);
-    if (isServerBlock(block.id) && token) blockApi.delete(block.id, token).catch(() => {});
+    if (isServerBlock(block.id) && token) {
+      setRemoving(true);
+      try {
+        await blockApi.delete(block.id, token);
+      } catch (err) {
+        setUploadError(blockErrorText(err, "Couldn't delete this block"));
+        setRemoving(false);
+        return;
+      }
+    }
     store.removeBlock(block.id);
     onClose();
   };
@@ -1957,8 +2013,8 @@ function BlockEditPanel({
           Editing block
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <span onClick={removeBlock} style={{ fontSize: 12.5, color: GR_MUTED, cursor: "pointer" }}>
-            Remove
+          <span onClick={removeBlock} style={{ fontSize: 12.5, color: GR_MUTED, cursor: removing ? "default" : "pointer" }}>
+            {removing ? "Removing…" : "Remove"}
           </span>
           <span onClick={onClose} style={{ fontSize: 12.5, color: GR_PRIMARY, fontWeight: 600, cursor: "pointer" }}>
             Done
