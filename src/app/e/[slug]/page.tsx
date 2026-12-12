@@ -14,6 +14,7 @@ import {
   countSignals, blockMarksFor, otsUrlsByMediaId, mediaIdsByStorageUrl, shortHash,
   type SignalCounts,
 } from "@/lib/proofSignals";
+import { trustOrdinal } from "@/lib/trust";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -80,11 +81,6 @@ const LEVEL_COLORS: Record<string, string> = {
   email: GR_EMAIL, registry: GR_MUTED, none: GR_MUTED,
 };
 
-const TRUST_ORDER = ["none", "registry", "email", "domain", "partial", "full", "live"];
-function trustOrdinal(level: string): number {
-  const i = TRUST_ORDER.indexOf(level);
-  return i < 0 ? 0 : i;
-}
 
 function blockKindOf(block: PublicBlock): LedgerKind {
   const media = block.media[0];

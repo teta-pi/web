@@ -21,6 +21,7 @@ import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, m
 import type { DomainVerifyInstructions, PublicLegalEntity, BlockAllowance, BlockLimitReached } from "@/lib/api";
 import type { Block, Business, EntityKind, VerificationLevel } from "@/lib/types";
 import { isPersonKind, normalizeEntityKind } from "@/lib/types";
+import { trustOrdinal } from "@/lib/trust";
 import {
   GR_INK, GR_BODY, GR_MUTED, GR_PRIMARY, GR_PRIMARY_HOVER, GR_TINT, GR_LILAC, GR_ORANGE,
   GR_BORDER, GR_RAISED, GR_MONO_FONT, GR_STRIPE, GR_INKSTRIPE,
@@ -114,14 +115,8 @@ function useViewport() {
 // "Grid of Record" design tokens (3.15) now live in @/components/GridOfRecord,
 // shared with the search results page (3.16b) — see the import above.
 
-// none < registry/email/domain < partial < full < live — used only to derive
-// the facts strip's compact "L{n}" trust stat from the real backend enum.
-const TRUST_ORDER: VerificationLevel[] = ["none", "registry", "email", "domain", "partial", "full", "live"];
-function trustOrdinal(level: VerificationLevel | null): number {
-  if (!level) return 0;
-  const i = TRUST_ORDER.indexOf(level);
-  return i < 0 ? 0 : i;
-}
+// The facts strip's compact "L{n}" trust stat comes from @/lib/trust — one
+// mapping of the api's canonical level (1.38), shared with /e and /search.
 
 function yearOf(dateLike: string | null | undefined): string {
   if (!dateLike) return "—";
