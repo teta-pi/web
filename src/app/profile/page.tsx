@@ -17,8 +17,8 @@ import {
 } from "@/components/ui/VerificationIcon";
 import { useProfileStore, type ProfileView, type ProfileBlock } from "@/stores/useProfileStore";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, mediaUrl } from "@/lib/api";
-import type { DomainVerifyInstructions, PublicLegalEntity } from "@/lib/api";
+import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, mediaUrl, packApi, blockLimitOf } from "@/lib/api";
+import type { DomainVerifyInstructions, PublicLegalEntity, BlockAllowance, BlockLimitReached } from "@/lib/api";
 import type { Block, Business, EntityKind, VerificationLevel } from "@/lib/types";
 import { isPersonKind, normalizeEntityKind } from "@/lib/types";
 import {
@@ -657,6 +657,70 @@ function AddBlockTile({ onAdd, mobile: m }: { onAdd: () => void; mobile: boolean
   );
 }
 
+// ===== Block meter (1.36) =====
+// Owner-only "used / total" for the entity's block allowance (10 included +
+// any one-time packs). Re-fetched whenever the block count changes so it
+// tracks adds/deletes; links to the packs page. Renders nothing until the
+// allowance is known (or for a non-owner — the endpoint 403s).
+function packsHref(businessId: string): string {
+  return `/profile/packs?entity=${encodeURIComponent(businessId)}`;
+}
+
+function BlockMeter({ businessId, count }: { businessId: string | null; count: number }) {
+  const store = useProfileStore();
+  const sharedToken = useAuthStore((s) => s.token);
+  const token = sharedToken ?? store.authToken ?? (typeof window !== "undefined" ? localStorage.getItem("auth_token") : null);
+  const [a, setA] = useState<BlockAllowance | null>(null);
+
+  useEffect(() => {
+    if (!businessId || !token) { setA(null); return; }
+    let live = true;
+    packApi.allowance(businessId, token).then((r) => { if (live) setA(r); }).catch(() => { if (live) setA(null); });
+    return () => { live = false; };
+  }, [businessId, token, count]);
+
+  if (!a || !businessId) return null;
+  const pct = a.total > 0 ? Math.min(100, Math.round((a.used / a.total) * 100)) : 100;
+  const full = a.remaining <= 0;
+  return (
+    <a
+      href={packsHref(businessId)}
+      title={`${a.included} included${a.purchased ? ` + ${a.purchased} from packs` : ""}${a.refunded ? ` − ${a.refunded} refunded` : ""}`}
+      style={{ display: "inline-flex", alignItems: "center", gap: 8, textDecoration: "none", padding: "5px 10px", border: `1px solid ${full ? GR_ORANGE : GR_BORDER}`, background: "#fff" }}
+    >
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: full ? GR_ORANGE : GR_BODY, letterSpacing: "0.4px" }}>
+        {a.used} / {a.total} blocks
+      </span>
+      <span aria-hidden style={{ width: 56, height: 4, background: GR_TINT, position: "relative", display: "inline-block" }}>
+        <span style={{ position: "absolute", inset: 0, width: `${pct}%`, background: full ? GR_ORANGE : GR_PRIMARY }} />
+      </span>
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_PRIMARY }}>{full ? "get more →" : "packs"}</span>
+    </a>
+  );
+}
+
+// Shown in place of the add tile when the API answered 402 (allowance
+// reached) — previously the 402 silently fell through to a local-only block
+// that was never saved.
+function BlockLimitTile({ limit, businessId, mobile: m }: { limit: BlockLimitReached; businessId: string; mobile: boolean }) {
+  return (
+    <a
+      href={packsHref(businessId)}
+      style={{
+        aspectRatio: m ? undefined : "1", minHeight: m ? 96 : undefined, border: `1px dashed ${GR_ORANGE}`, background: GR_STRIPE,
+        display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 7,
+        textDecoration: "none", padding: 12, textAlign: "center",
+      }}
+    >
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_ORANGE, letterSpacing: "0.8px" }}>
+        {limit.used} / {limit.allowance} USED
+      </span>
+      <span style={{ fontSize: 12.5, color: GR_INK, fontWeight: 600 }}>Block allowance reached</span>
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_PRIMARY }}>add a pack →</span>
+    </a>
+  );
+}
+
 // ===== Region 5: Ledger controls =====
 function LedgerControls({
   mobile: m, filter, setFilter, isEdit, businessId, entityName, total,
@@ -698,6 +762,7 @@ function LedgerControls({
         </div>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           {hint && <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_MUTED }}>{hint}</span>}
+          {isEdit && <BlockMeter businessId={businessId} count={total} />}
           {isEdit && <PiCamButton businessId={businessId} entityName={entityName} />}
         </div>
       </div>
@@ -718,6 +783,7 @@ function LedgerControls({
         {hint && <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_MUTED }}>{hint}</span>}
         {/* Connect Camera lives next to the blocks it feeds (QA #30) — moved
             here from the old EditView now that blocks are a shared region. */}
+        {isEdit && <BlockMeter businessId={businessId} count={total} />}
         {isEdit && <PiCamButton businessId={businessId} entityName={entityName} />}
       </div>
     </div>
@@ -741,6 +807,13 @@ function StatementLedger({
   const indexed = store.blocks.map((b, i) => ({ block: b, index: i }));
   const visible = filter === "ALL" ? indexed : indexed.filter(({ block }) => blockKind(block) === filter);
 
+  // 1.36: set when the API answers 402 (allowance reached) — the add tile
+  // becomes a link to the packs page instead of a local-only block. Cleared
+  // when the block count drops (a delete frees a slot).
+  const [limit, setLimit] = useState<BlockLimitReached | null>(null);
+  const blockCount = store.blocks.length;
+  useEffect(() => { setLimit((l) => (l && blockCount < l.used ? null : l)); }, [blockCount]);
+
   // Persist the new block up front so it has a real id (needed for media upload).
   const handleAddBlock = async () => {
     if (store.businessId && token) {
@@ -750,7 +823,9 @@ function StatementLedger({
         store.addBlock(mapped);
         setEditingBlockId(mapped.id);
         return;
-      } catch {
+      } catch (err) {
+        const over = blockLimitOf(err);
+        if (over) { setLimit(over); return; }
         // fall through to a local-only block if the API is unreachable
       }
     }
@@ -772,7 +847,9 @@ function StatementLedger({
           mobile={m}
         />
       ))}
-      {isEdit && <AddBlockTile onAdd={handleAddBlock} mobile={m} />}
+      {isEdit && (limit && store.businessId
+        ? <BlockLimitTile limit={limit} businessId={store.businessId} mobile={m} />
+        : <AddBlockTile onAdd={handleAddBlock} mobile={m} />)}
       {!isEdit && visible.length === 0 && (
         <div style={{ gridColumn: "1 / -1", padding: "40px 0", textAlign: "center", color: GR_MUTED, fontSize: 13.5 }}>
           No statements yet.

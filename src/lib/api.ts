@@ -262,7 +262,68 @@ export const adminApi = {
 
   healthCheck: (token: string) =>
     request<AdminHealthCheck>("/admin/health-check", {}, token),
+
+  // Block-pack orders (api 1.36). Manual provider: an admin confirms the
+  // money arrived off-platform → mark-paid writes ONE ledger grant. Refund is
+  // refused (409 with blocks_to_remove) if it would drop the entity below the
+  // blocks it already uses. Every action is in admin_audit_log.
+  orders: (token: string, status?: OrderStatus) =>
+    request<AdminPackOrder[]>(`/admin/orders${status ? `?status=${status}` : ""}`, {}, token),
+
+  markOrderPaid: (token: string, id: string) =>
+    request<{ order: PackOrder; allowance: BlockAllowance }>(`/admin/orders/${id}/mark-paid`, { method: "POST" }, token),
+
+  refundOrder: (token: string, id: string) =>
+    request<{ order: PackOrder; allowance: BlockAllowance }>(`/admin/orders/${id}/refund`, { method: "POST" }, token),
+
+  cancelOrder: (token: string, id: string) =>
+    request<{ order: PackOrder; allowance: BlockAllowance }>(`/admin/orders/${id}/cancel`, { method: "POST" }, token),
 };
+
+export type OrderStatus = "pending" | "paid" | "failed" | "cancelled" | "refunded";
+
+export interface BlockPack {
+  id: string;
+  blocks: number;
+  price_cents: number;
+  currency: string;
+}
+
+export interface BlockAllowance {
+  business_id: string;
+  included: number;
+  purchased: number;
+  refunded: number;
+  total: number;
+  used: number;
+  remaining: number;
+  packs_url: string;
+}
+
+export interface PackOrder {
+  id: string;
+  business_id: string;
+  pack_id: string;
+  blocks: number;
+  amount_cents: number;
+  currency: string;
+  status: OrderStatus;
+  provider: string;
+  created_at: string | null;
+  paid_at: string | null;
+  refunded_at: string | null;
+}
+
+export interface AdminPackOrder extends PackOrder {
+  user_id: string;
+  provider_ref: string | null;
+  business_name: string | null;
+  user_email: string | null;
+}
+
+export function formatPrice(cents: number, currency: string): string {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency, minimumFractionDigits: cents % 100 ? 2 : 0 }).format(cents / 100);
+}
 
 export interface AdminUser {
   id: string;
@@ -526,6 +587,54 @@ export const blockApi = {
   list: (businessId: string, token?: string): Promise<Block[]> =>
     request(`/businesses/${businessId}/blocks`, {}, token),
 };
+
+// Block packs (api 1.36) — everything is free, 10 blocks included per entity;
+// extra blocks come in one-time permanent packs. Orders go through a
+// provider-agnostic flow; today the provider is "manual" (an order waits as
+// `pending` until an admin confirms payment), so `checkout.redirect_url` is
+// null. When Stripe lands (1.31) a non-null redirect_url is where to send the
+// buyer — the UI below already follows it if present.
+export const packApi = {
+  list: (): Promise<BlockPack[]> => request("/packs"),
+
+  allowance: (businessId: string, token: string): Promise<BlockAllowance> =>
+    request(`/businesses/${businessId}/allowance`, {}, token),
+
+  order: (
+    businessId: string,
+    packId: string,
+    token: string,
+    idempotencyKey?: string
+  ): Promise<{ order: PackOrder; checkout: { redirect_url: string | null } | null; allowance: BlockAllowance }> =>
+    request(
+      `/businesses/${businessId}/orders`,
+      { method: "POST", body: JSON.stringify({ pack_id: packId, idempotency_key: idempotencyKey }) },
+      token
+    ),
+
+  myOrders: (token: string, businessId?: string): Promise<PackOrder[]> =>
+    request(`/me/orders${businessId ? `?business_id=${businessId}` : ""}`, {}, token),
+
+  cancel: (orderId: string, token: string): Promise<PackOrder> =>
+    request(`/me/orders/${orderId}/cancel`, { method: "POST" }, token),
+};
+
+// The 402 body POST /businesses/{id}/blocks returns at the cap (api 1.30 +
+// 1.36's remaining/packs_url). Null for any other error.
+export interface BlockLimitReached {
+  message: string;
+  used: number;
+  allowance: number;
+  remaining: number;
+  packs_url?: string;
+}
+
+export function blockLimitOf(err: unknown): BlockLimitReached | null {
+  if (!(err instanceof ApiError) || err.status !== 402) return null;
+  const d = err.detail as Partial<BlockLimitReached> | null;
+  if (!d || typeof d !== "object" || typeof d.used !== "number") return null;
+  return { message: d.message ?? "Block allowance reached.", used: d.used, allowance: d.allowance ?? d.used, remaining: d.remaining ?? 0, packs_url: d.packs_url };
+}
 
 export const devices = {
   generateToken: (token: string): Promise<{ token: string; entity_id: string; entity_name: string; expires_in: number }> =>

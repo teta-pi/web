@@ -12,6 +12,9 @@ import {
   AdminAnalytics,
   AdminProductMetrics,
   AdminHealthCheck,
+  AdminPackOrder,
+  OrderStatus,
+  formatPrice,
 } from "@/lib/api";
 import {
   GR_INK, GR_BODY, GR_MUTED, GR_PRIMARY, GR_PRIMARY_HOVER,
@@ -35,7 +38,7 @@ const secondaryBtn: React.CSSProperties = {
   cursor: "pointer", fontFamily: "inherit",
 };
 
-type Tab = "dashboard" | "analytics" | "users" | "claims" | "entities" | "audit";
+type Tab = "dashboard" | "analytics" | "users" | "claims" | "entities" | "orders" | "audit";
 
 export default function AdminPage() {
   const [token, setToken] = useState<string | null>(null);
@@ -176,7 +179,7 @@ function AdminDashboard({ token, onLogout }: { token: string; onLogout: () => vo
         {/* Tabs — segmented bar, same underline-accent pattern as /search's
             filter tabs and /login's mode switch */}
         <div style={{ display: "flex", flexWrap: "wrap", border: `1px solid ${GR_BORDER}`, background: "#fff", marginBottom: 16 }}>
-          {(["dashboard", "analytics", "users", "claims", "entities", "audit"] as Tab[]).map((t) => (
+          {(["dashboard", "analytics", "users", "claims", "entities", "orders", "audit"] as Tab[]).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -188,7 +191,7 @@ function AdminDashboard({ token, onLogout }: { token: string; onLogout: () => vo
                 border: "none", borderRight: `1px solid ${GR_BORDER}`,
               }}
             >
-              {t === "dashboard" ? "Dashboard" : t === "analytics" ? "Analytics" : t === "users" ? "Users" : t === "claims" ? "Claims" : t === "entities" ? "Entities" : "Audit log"}
+              {t === "dashboard" ? "Dashboard" : t === "analytics" ? "Analytics" : t === "users" ? "Users" : t === "claims" ? "Claims" : t === "entities" ? "Entities" : t === "orders" ? "Orders" : "Audit log"}
             </button>
           ))}
         </div>
@@ -198,6 +201,7 @@ function AdminDashboard({ token, onLogout }: { token: string; onLogout: () => vo
         {tab === "users" && <UsersTab token={token} />}
         {tab === "claims" && <ClaimsTab token={token} />}
         {tab === "entities" && <EntitiesTab token={token} />}
+        {tab === "orders" && <OrdersTab token={token} />}
         {tab === "audit" && <AuditTab token={token} />}
       </div>
     </div>
@@ -926,6 +930,98 @@ function AuditTab({ token }: { token: string }) {
         </tbody>
       </table>
       {data && <Pager total={data.total} offset={offset} onOffset={setOffset} pageSize={100} />}
+    </div>
+  );
+}
+
+/* ── Orders tab (block packs, 1.36) ────────────────────────────────────────── */
+
+// Manual payment provider: an order waits as `pending` until an admin
+// confirms the money arrived off-platform. Mark paid writes ONE ledger grant
+// (the api refuses a second); refund writes ONE compensating row and is
+// refused (409) if the entity already uses blocks from the pack — the owner
+// must delete blocks first. Every action lands in the audit log.
+const ORDER_FILTERS: (OrderStatus | undefined)[] = [undefined, "pending", "paid", "refunded", "cancelled", "failed"];
+const ORDER_STATUS_COLOR: Record<string, string> = {
+  pending: GR_ORANGE, paid: GR_PRIMARY, refunded: GR_MUTED, cancelled: GR_MUTED, failed: GR_MUTED,
+};
+
+function OrdersTab({ token }: { token: string }) {
+  const [data, setData] = useState<AdminPackOrder[] | null>(null);
+  const [status, setStatus] = useState<OrderStatus | undefined>("pending");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string>("");
+
+  const load = useCallback(() => {
+    adminApi.orders(token, status).then(setData).catch(() => setData([]));
+  }, [token, status]);
+  useEffect(load, [load]);
+
+  const act = async (o: AdminPackOrder, kind: "paid" | "refund" | "cancel") => {
+    const verb = kind === "paid" ? "Mark this order PAID" : kind === "refund" ? "REFUND this order" : "Cancel this order";
+    if (!confirm(`${verb}?\n\n${o.business_name ?? o.business_id} · +${o.blocks} blocks · ${formatPrice(o.amount_cents, o.currency)}`)) return;
+    setBusy(o.id); setMsg("");
+    try {
+      const r = kind === "paid" ? await adminApi.markOrderPaid(token, o.id)
+        : kind === "refund" ? await adminApi.refundOrder(token, o.id)
+        : await adminApi.cancelOrder(token, o.id);
+      setMsg(`✓ ${o.business_name ?? o.business_id}: ${r.order.status} — allowance now ${r.allowance.used} / ${r.allowance.total}`);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Action failed");
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <div style={{ ...card, overflow: "hidden" }}>
+      <div style={{ padding: "14px 14px 0", display: "flex", gap: 6, flexWrap: "wrap" }}>
+        {ORDER_FILTERS.map((s) => (
+          <button
+            key={s ?? "all"}
+            onClick={() => setStatus(s)}
+            style={{
+              fontSize: 12, fontWeight: 600, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit",
+              color: status === s ? "#fff" : GR_BODY,
+              background: status === s ? GR_PRIMARY : "#fff",
+              border: status === s ? "none" : `1px solid ${GR_BORDER}`,
+            }}
+          >
+            {s ? s[0].toUpperCase() + s.slice(1) : "All"}
+          </button>
+        ))}
+      </div>
+      {msg && <div style={{ padding: "10px 14px 0", fontSize: 13, color: msg.startsWith("✓") ? GR_PRIMARY : GR_ORANGE }}>{msg}</div>}
+      <table style={{ width: "100%", borderCollapse: "collapse", marginTop: 10 }}>
+        <thead><tr>
+          <th style={th}>Created</th><th style={th}>Entity</th><th style={th}>Buyer</th><th style={th}>Pack</th><th style={th}>Amount</th><th style={th}>Status</th><th style={th}></th>
+        </tr></thead>
+        <tbody>
+          {data?.map((o) => (
+            <tr key={o.id}>
+              <td style={td}>{o.created_at ? fmtDate(o.created_at) : "—"}</td>
+              <td style={td}>{o.business_name ?? <span style={{ fontFamily: GR_MONO_FONT, fontSize: 12 }}>{o.business_id}</span>}</td>
+              <td style={{ ...td, fontSize: 12.5, color: GR_BODY }}>{o.user_email ?? "—"}</td>
+              <td style={{ ...td, fontFamily: GR_MONO_FONT, fontSize: 12.5 }}>+{o.blocks}</td>
+              <td style={td}>{formatPrice(o.amount_cents, o.currency)}</td>
+              <td style={td}><Badge text={o.status.toUpperCase()} color={ORDER_STATUS_COLOR[o.status] ?? GR_MUTED} /></td>
+              <td style={{ ...td, whiteSpace: "nowrap" }}>
+                {o.status === "pending" && (
+                  <>
+                    <button disabled={busy === o.id} onClick={() => act(o, "paid")} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 12, marginRight: 6, background: GR_PRIMARY, color: "#fff", border: "none" }}>Mark paid</button>
+                    <button disabled={busy === o.id} onClick={() => act(o, "cancel")} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 12 }}>Cancel</button>
+                  </>
+                )}
+                {o.status === "paid" && (
+                  <button disabled={busy === o.id} onClick={() => act(o, "refund")} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 12, color: GR_ORANGE, borderColor: GR_ORANGE }}>Refund</button>
+                )}
+              </td>
+            </tr>
+          ))}
+          {data && data.length === 0 && (
+            <tr><td style={{ ...td, color: GR_MUTED }} colSpan={7}>No orders.</td></tr>
+          )}
+        </tbody>
+      </table>
     </div>
   );
 }
