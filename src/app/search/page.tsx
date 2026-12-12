@@ -24,17 +24,17 @@ import type { ProfileBlock } from "@/stores/useProfileStore";
 import {
   GR_INK, GR_BODY, GR_MUTED, GR_PRIMARY, GR_PRIMARY_HOVER, GR_LILAC, GR_ORANGE,
   GR_BORDER, GR_RAISED, GR_MONO_FONT, GR_STRIPE, GR_INKSTRIPE,
-  mapServerBlock, blockKind, blockMarks, blockMediaLabel,
+  mapServerBlock, blockKind, blockMarks, blockMediaLabel, profileSignalCounts,
   SealGlyph, BlockDetailModal, type LedgerKind,
 } from "@/components/GridOfRecord";
 
-// Search results fetch one blockApi.list() per row to derive real c2pa/btc
+// Search results fetch one blockApi.list() per row to derive real device/btc
 // marks and build the evidence grid — /search itself only returns
 // block_count, not per-block signing state (see docs/known-issues.md). Kept
 // modest since every extra row is an extra parallel request.
 const RESULT_LIMIT = 12;
 
-type EntityMark = "registry" | "c2pa" | "btc";
+type EntityMark = "registry" | "device" | "btc";
 type TrustFilter = "ALL" | "FULL" | "PARTIAL" | "DECLARED";
 
 interface ResultRowData {
@@ -60,13 +60,17 @@ function buildAnswer(hasRegistry: boolean, blocks: ProfileBlock[]): string {
   }
   const titles = blocks.slice(0, 3).map((b) => b.title || "untitled block");
   const more = blocks.length > 3 ? `, and ${blocks.length - 3} more` : "";
-  const signed = blocks.filter((b) => b.media?.c2pa_verified || b.media?.bitcoin_confirmed).length;
-  const signedPart = signed > 0 ? ` ${signed} signed with C2PA or bitcoin timestamping.` : " None signed yet.";
+  // 3.28: count what each number really is (same helper as /e and /profile);
+  // the old line said "signed with C2PA" while counting BTC confirmations.
+  const c = profileSignalCounts(blocks);
+  const signedPart = c.anchored > 0 || c.deviceSigned > 0
+    ? ` ${c.anchored} of ${c.media} media anchored in Bitcoin${c.deviceSigned > 0 ? `, ${c.deviceSigned} signed by a paired Pi CAM` : ""}.`
+    : " Nothing anchored yet.";
   const regPart = hasRegistry ? "Registry-attested. " : "";
   return `${regPart}${blocks.length} block${blocks.length === 1 ? "" : "s"} on record: ${titles.join(", ")}${more}.${signedPart}`;
 }
 
-// Entity-level marks (unlike a block tile's marks, capped at c2pa+btc since
+// Entity-level marks (unlike a block tile's marks, capped at device+btc since
 // there's no per-block registry association — 3.15b) can include all three:
 // registry verification is entity-level, so it's real here. 0 marks (L0,
 // `verification_level: "none"`) is a normal, documented registry state
@@ -86,12 +90,12 @@ function trustBadge(marks: EntityMark[]): { label: string; color: string; dashed
 
 function buildRow(result: SearchResult, rawBlocks: ProfileBlock[]): ResultRowData {
   const hasRegistry = !!result.registry_data;
-  const hasC2pa = rawBlocks.some((b) => b.media?.c2pa_verified);
-  const hasBtc = rawBlocks.some((b) => b.media?.bitcoin_confirmed);
+  // 3.28: the media seal is the real device signature, not c2pa (gated, S-26).
+  const sig = profileSignalCounts(rawBlocks);
   const marks: EntityMark[] = [
     ...(hasRegistry ? (["registry"] as const) : []),
-    ...(hasC2pa ? (["c2pa"] as const) : []),
-    ...(hasBtc ? (["btc"] as const) : []),
+    ...(sig.deviceSigned > 0 ? (["device"] as const) : []),
+    ...(sig.anchored > 0 ? (["btc"] as const) : []),
   ];
   const badge = trustBadge(marks);
   return {

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import AppHeader from "@/components/AppHeader";
 import { mediaUrl } from "@/lib/api";
+import { otsUrlsByMediaId } from "@/lib/proofSignals";
 
 const INDIGO = "#5B45C9";
 const SUN = "#F59A2E";
@@ -28,8 +29,14 @@ interface PublicBlockMedia {
   type: string;
   storage_url: string;
   original_hash: string | null;
+  // c2pa_verified/c2pa_signer are still returned but never rendered (gated
+  // server-side, S-26 / 3.26). device_signature_verified is the real
+  // signature fact: an ECDSA P-256 check against the paired Pi CAM's key
+  // (api 1.29), shown since 3.28.
   c2pa_verified: boolean;
   c2pa_signer: string | null;
+  device_upload?: boolean;
+  device_signature_verified?: boolean;
   bitcoin_confirmed: boolean;
   bitcoin_block: number | null;
   uploaded_at: string;
@@ -51,14 +58,25 @@ export default function PublicBlockPage() {
   const params = useParams<{ slug: string; blockId: string }>();
   const [block, setBlock] = useState<PublicBlock | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const [ots, setOts] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!params?.blockId) return;
-    fetch(`${API_BASE}/api/v1/blocks/${params.blockId}`)
+    fetch(`${API_BASE}/api/v1/blocks/${encodeURIComponent(params.blockId)}`)
       .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
       .then(setBlock)
       .catch(() => setNotFound(true));
   }, [params?.blockId]);
+
+  // .ots links come only from the api's own /proof (3.28); a failed read
+  // just leaves them off.
+  useEffect(() => {
+    if (!block?.business_id) return;
+    fetch(`${API_BASE}/api/v1/businesses/${encodeURIComponent(block.business_id)}/proof`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((proof) => setOts(otsUrlsByMediaId(proof, API_BASE)))
+      .catch(() => {});
+  }, [block?.business_id]);
 
   return (
     <div style={{ minHeight: "100vh", background: "linear-gradient(180deg,#EEF2FC 0%,#FBFAF4 50%,#EDF1FB 100%)", color: TEXT, fontFamily: "'Manrope','Trebuchet MS','Segoe UI',sans-serif", position: "relative" }}>
@@ -113,13 +131,20 @@ export default function PublicBlockPage() {
                             #sha256:{m.original_hash.slice(0, 16)}…
                           </span>
                         )}
-                        {m.c2pa_verified && (
-                          <span style={{ fontSize: 11.5, fontFamily: "ui-monospace,monospace", color: INDIGO }}>c2pa:verified</span>
-                        )}
+                        {m.device_signature_verified === true ? (
+                          <span style={{ fontSize: 11.5, fontFamily: "ui-monospace,monospace", color: INDIGO }}>device:signed</span>
+                        ) : m.device_upload ? (
+                          <span style={{ fontSize: 11.5, fontFamily: "ui-monospace,monospace", color: MUTED }}>device upload · no signature</span>
+                        ) : null}
                         {m.bitcoin_confirmed ? (
                           <span style={{ fontSize: 11.5, fontFamily: "ui-monospace,monospace", color: SUN }}>btc:ts:confirmed{m.bitcoin_block ? ` #${m.bitcoin_block}` : ""}</span>
                         ) : (
                           <span style={{ fontSize: 11.5, fontFamily: "ui-monospace,monospace", color: MUTED }}>btc:ts:pending</span>
+                        )}
+                        {ots[m.id] && (
+                          <a href={ots[m.id]} download rel="noopener" style={{ fontSize: 12.5, fontWeight: 600, color: INDIGO, textDecoration: "none" }}>
+                            .ots proof ↓
+                          </a>
                         )}
                       </div>
                     </div>

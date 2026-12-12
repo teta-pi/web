@@ -4,6 +4,7 @@ import { useState } from "react";
 import { mediaUrl } from "@/lib/api";
 import type { Block } from "@/lib/types";
 import type { ProfileBlock } from "@/stores/useProfileStore";
+import { countSignals, blockMarksFor, type BlockMark, type SignalBlock, type SignalCounts } from "@/lib/proofSignals";
 
 // Shared "Grid of Record" design tokens + pieces used by both the profile
 // page (3.15) and the search results page (3.16b) — extracted here rather
@@ -33,6 +34,10 @@ export function mapServerBlock(b: Block): ProfileBlock {
     title: b.title ?? "",
     desc: b.description ?? "",
     createdAt: b.created_at,
+    allMedia: (b.media ?? []).map((mm) => ({
+      device_signature_verified: mm.device_signature_verified === true,
+      bitcoin_confirmed: mm.bitcoin_confirmed,
+    })),
     media: media
       ? {
           // "pi_camera" is a source-of-upload fact (device_upload), not a
@@ -45,6 +50,7 @@ export function mapServerBlock(b: Block): ProfileBlock {
           storage_url: media.storage_url,
           original_hash: media.original_hash,
           c2pa_verified: media.c2pa_verified,
+          device_signature_verified: media.device_signature_verified === true,
           bitcoin_confirmed: media.bitcoin_confirmed,
           bitcoin_block: media.bitcoin_block,
           type: media.type,
@@ -57,7 +63,7 @@ export function mapServerBlock(b: Block): ProfileBlock {
 // There's no "audio" media type and no per-block registry association —
 // both spec concepts don't map onto real data (documented in 3.15b, see
 // docs/known-issues.md), so KIND drops audio and a tile's seal maxes out at
-// c2pa+btc, never registry.
+// device+btc, never registry (3.28: device signature replaced c2pa).
 export type LedgerKind = "VIDEO" | "PHOTO" | "TEXT" | "FILE";
 
 // `media.type` is a free-form string in the API, not an enum, and two
@@ -86,11 +92,27 @@ export function blockKind(block: ProfileBlock): LedgerKind {
   return mediaKind(block.media.type);
 }
 
-export function blockMarks(block: ProfileBlock): Array<"c2pa" | "btc"> {
-  const marks: Array<"c2pa" | "btc"> = [];
-  if (block.media?.c2pa_verified) marks.push("c2pa");
-  if (block.media?.bitcoin_confirmed) marks.push("btc");
-  return marks;
+// A ProfileBlock as the shared proof-signal helpers see it: every media row
+// when mapServerBlock captured them, else the single local `media`.
+function asSignalBlock(block: ProfileBlock): SignalBlock {
+  if (block.allMedia) return { media: block.allMedia };
+  if (!block.media) return { media: [] };
+  return {
+    media: [{
+      device_signature_verified: block.media.device_signature_verified,
+      bitcoin_confirmed: block.media.bitcoin_confirmed === true,
+    }],
+  };
+}
+
+export function blockMarks(block: ProfileBlock): BlockMark[] {
+  return blockMarksFor(asSignalBlock(block));
+}
+
+// The one set of counts /profile's attestation bar, facts strip and agent
+// panel all read (3.28), same helper as /e/[slug].
+export function profileSignalCounts(blocks: ProfileBlock[]): SignalCounts {
+  return countSignals(blocks.map(asSignalBlock));
 }
 
 export function blockHashLabel(block: ProfileBlock): string {
@@ -112,12 +134,17 @@ export function formatTileDate(iso: string | null | undefined): string {
   return `${String(d.getUTCDate()).padStart(2, "0")} ${months[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 }
 
-export type SealKind = "registry" | "c2pa" | "btc";
+// "device" (3.28) is the real capture-signature seal: an ECDSA P-256
+// signature from a paired Pi CAM, verified by the api
+// (media.device_signature_verified). It takes the round shape the c2pa seal
+// had, filled when verified; "c2pa" stays for pages not yet moved over and
+// never shows as verified (gated server-side, S-26 / 3.26).
+export type SealKind = "registry" | "c2pa" | "device" | "btc";
 
 export function SealGlyph({ kind, verified, size = 14 }: { kind: SealKind; verified: boolean; size?: number }) {
   const line = verified ? (kind === "btc" ? GR_ORANGE : GR_PRIMARY) : GR_MUTED;
   const fill = kind === "c2pa" ? "transparent" : verified ? line : "transparent";
-  const radius = kind === "c2pa" ? "50%" : "1px";
+  const radius = kind === "c2pa" || kind === "device" ? "50%" : "1px";
   const rot = kind === "btc" ? "45deg" : "0deg";
   return (
     <span

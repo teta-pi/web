@@ -44,6 +44,10 @@ export interface MediaItem {
   // Fact, not a trust claim: this media arrived through a paired device's
   // upload endpoint ("Pi CAM Captures" block). Independent of c2pa_verified.
   device_upload?: boolean;
+  // Real trust fact (api 1.29, 3.28): the api verified an ECDSA P-256
+  // signature over this capture's hash with the paired Pi CAM's registered
+  // key. This, not c2pa_verified, is what the "device" seal shows.
+  device_signature_verified?: boolean;
   bitcoin_confirmed: boolean;
   bitcoin_block: number | null;
   uploaded_at: string;

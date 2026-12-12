@@ -10,12 +10,16 @@ import {
   blockMediaLabel, formatTileDate, SealGlyph, mediaKind, type LedgerKind, type SealKind,
 } from "@/components/GridOfRecord";
 import { mediaUrl } from "@/lib/api";
+import {
+  countSignals, blockMarksFor, otsUrlsByMediaId, mediaIdsByStorageUrl, shortHash,
+  type SignalCounts,
+} from "@/lib/proofSignals";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 // Two accent colors used across the app for these exact trust signals
 // (domain/email verification) — same hex values profile.tsx's own method
-// cards use, just not part of the shared registry/c2pa/btc GridOfRecord set.
+// cards use, just not part of the shared registry/device/btc GridOfRecord set.
 const GR_DOMAIN = "#3FA97C";
 const GR_EMAIL = "#3F7FA0";
 
@@ -33,6 +37,7 @@ function useViewport() {
 }
 
 interface PublicProfile {
+  id: string;
   name: string;
   slug: string;
   entity_type: string;
@@ -57,7 +62,13 @@ interface PublicProfile {
     // media_url is the public payload's own name for storage_url — it was
     // returned all along but went undeclared here, which is half of why no
     // photo ever rendered on this page (known-issues §6.8).
-    media: { type: string; media_url: string | null; c2pa_verified: boolean; captured_at: string | null; bitcoin_confirmed: boolean; bitcoin_block: number | null }[];
+    // c2pa_verified is still in the payload but never rendered (gated, S-26
+    // / 3.26). device_signature_verified is the real signature fact (3.28).
+    media: {
+      type: string; media_url: string | null; content_hash?: string | null;
+      device_upload?: boolean; device_signature_verified?: boolean;
+      captured_at: string | null; bitcoin_confirmed: boolean; bitcoin_block: number | null;
+    }[];
   }[];
   created_at: string;
 }
@@ -75,28 +86,22 @@ function trustOrdinal(level: string): number {
   return i < 0 ? 0 : i;
 }
 
-function yearOf(dateLike: string | null | undefined): string {
-  if (!dateLike) return "—";
-  const m = dateLike.match(/\d{4}/);
-  return m ? m[0] : "—";
-}
-
 function blockKindOf(block: PublicBlock): LedgerKind {
   const media = block.media[0];
   if (!media) return "TEXT";
   return mediaKind(media.type);
 }
 
-function blockMarksOf(block: PublicBlock): Array<"c2pa" | "btc"> {
-  const marks: Array<"c2pa" | "btc"> = [];
-  if (block.media.some((mm) => mm.c2pa_verified)) marks.push("c2pa");
-  if (block.media.some((mm) => mm.bitcoin_confirmed)) marks.push("btc");
-  return marks;
-}
+// media_url -> .ots link, resolved once per page from /proof + /blocks (3.28).
+type OtsByMediaUrl = Record<string, string>;
 
-// ===== Attestation bar — same three seals (registry/c2pa/btc) as /profile's
-// Visitor mode, derived from this same public payload. No re-check-timestamp
-// cell here: the public endpoint returns no updated_at (see docs/known-issues.md). =====
+// ===== Attestation bar — registry / device signature / bitcoin, derived from
+// this same public payload through countSignals() (lib/proofSignals), the
+// one source for every count on this page. 3.28 replaced the c2pa cell:
+// c2pa_verified is gated off server-side (S-26, 3.26) and proved nothing,
+// while device_signature_verified is a real ECDSA check the api performs
+// (1.29). No re-check-timestamp cell here: the public endpoint returns no
+// updated_at (see docs/known-issues.md). =====
 interface AttestationCellData { kind: SealKind; token: string; detail: string; state: string; verified: boolean }
 
 function AttestationCellView({ cell, mobile: m }: { cell: AttestationCellData; mobile: boolean }) {
@@ -132,7 +137,7 @@ function AttestationCellView({ cell, mobile: m }: { cell: AttestationCellData; m
   );
 }
 
-function AttestationBar({ profile, mobile: m }: { profile: PublicProfile; mobile: boolean }) {
+function AttestationBar({ profile, counts, mobile: m }: { profile: PublicProfile; counts: SignalCounts; mobile: boolean }) {
   // No person/business distinction here (unlike /profile's owner-only
   // AttestationBar) — this public payload's `registry` field is whatever the
   // backend actually found for this entity, business or person alike (e.g. a
@@ -146,27 +151,28 @@ function AttestationBar({ profile, mobile: m }: { profile: PublicProfile; mobile
     ? { kind: "registry", token: "registry:pending", detail: "check in progress", state: "pending", verified: false }
     : { kind: "registry", token: "registry:unverified", detail: "not yet checked", state: "unverified", verified: false };
 
-  const total = profile.blocks.length;
-  const signed = profile.blocks.filter((b) => b.media.some((mm) => mm.c2pa_verified)).length;
-  const c2paCell: AttestationCellData = {
-    kind: "c2pa", token: signed > 0 ? "c2pa:verified" : "c2pa:unverified",
-    detail: total > 0 ? `${signed} of ${total} blocks signed` : "no blocks yet",
-    state: signed > 0 ? "verified" : "unverified", verified: signed > 0,
+  const signed = counts.deviceSigned;
+  const deviceCell: AttestationCellData = {
+    kind: "device", token: signed > 0 ? "device:signed" : "device:unsigned",
+    detail: counts.media > 0 ? `${signed} of ${counts.media} media device-signed` : "no media yet",
+    state: signed > 0 ? "verified" : "none", verified: signed > 0,
   };
 
-  const btcBlocks = profile.blocks.filter((b) => b.media.some((mm) => mm.bitcoin_confirmed));
-  const latestBtc = btcBlocks.flatMap((b) => b.media).find((mm) => mm.bitcoin_block)?.bitcoin_block ?? null;
+  const anchored = counts.anchored;
+  const latestBtc = profile.blocks
+    .flatMap((b) => b.media)
+    .reduce<number | null>((max, mm) => (mm.bitcoin_confirmed && mm.bitcoin_block && (max === null || mm.bitcoin_block > max) ? mm.bitcoin_block : max), null);
   const btcCell: AttestationCellData = {
-    kind: "btc", token: btcBlocks.length > 0 ? "btc:ts:confirmed" : "btc:ts:unconfirmed",
-    detail: btcBlocks.length > 0
-      ? (latestBtc ? `block ${latestBtc.toLocaleString()}` : `${btcBlocks.length} block${btcBlocks.length > 1 ? "s" : ""} confirmed`)
-      : total > 0 ? "awaiting confirmation" : "no blocks yet",
-    state: btcBlocks.length > 0 ? "confirmed" : "unconfirmed", verified: btcBlocks.length > 0,
+    kind: "btc", token: anchored > 0 ? "btc:ts:confirmed" : "btc:ts:unconfirmed",
+    detail: anchored > 0
+      ? `${anchored} of ${counts.media} media anchored` + (latestBtc ? ` · latest #${latestBtc.toLocaleString()}` : "")
+      : counts.media > 0 ? "awaiting confirmation" : "no media yet",
+    state: anchored > 0 ? "confirmed" : "unconfirmed", verified: anchored > 0,
   };
 
   return (
     <div style={{ display: "flex", flexDirection: m ? "column" : "row", borderBottom: `1px solid ${GR_BORDER}`, background: GR_RAISED }}>
-      {[registryCell, c2paCell, btcCell].map((c) => (
+      {[registryCell, deviceCell, btcCell].map((c) => (
         <AttestationCellView key={c.kind} cell={c} mobile={m} />
       ))}
     </div>
@@ -174,7 +180,7 @@ function AttestationBar({ profile, mobile: m }: { profile: PublicProfile; mobile
 }
 
 // ===== Pre-verified-unclaimed disclosure (1.11, GTM honesty guardrail) —
-// deliberately NOT styled like the registry/c2pa/btc seals above: this flag
+// deliberately NOT styled like the registry/device/btc seals above: this flag
 // means less certainty (a public-data snapshot, no owner confirmation yet),
 // not more, so it borrows the dashed-border "not attested" convention
 // /search already uses for L0 rows instead of any seal color. Placed right
@@ -282,7 +288,7 @@ function EntityIdentity({ profile, mobile: m }: { profile: PublicProfile; mobile
 }
 
 // ===== Trust chips — email/domain/mcp signals that don't have their own
-// attestation-bar cell (registry/c2pa/btc do). =====
+// attestation-bar cell (registry/device/btc do). =====
 function TrustChips({ profile, mobile: m }: { profile: PublicProfile; mobile: boolean }) {
   const chips: { key: string; label: string; color: string }[] = [];
   if (profile.trust_level === "email") chips.push({ key: "email", label: "email:control · verified", color: GR_EMAIL });
@@ -309,14 +315,16 @@ function TrustChips({ profile, mobile: m }: { profile: PublicProfile; mobile: bo
 // ===== Facts strip — same shape as /profile's Visitor mode, sourced entirely
 // from this payload; "agent lookups / 30d" has no backend source on the
 // public endpoint either (see docs/known-issues.md), so "blocks on record"
-// (real data) fills that slot instead of a fabricated stat. =====
-function FactsStrip({ profile, mobile: m }: { profile: PublicProfile; mobile: boolean }) {
-  const signedBlocks = profile.blocks.filter((b) => b.media.some((mm) => mm.c2pa_verified || mm.bitcoin_confirmed)).length;
+// (real data) fills that slot instead of a fabricated stat. 3.28: the old
+// "signed blocks" stat really counted BTC-confirmed blocks and sat next to
+// "0 of N signed" in the bar; both numbers now come from countSignals()
+// and say what they count. =====
+function FactsStrip({ profile, counts, mobile: m }: { profile: PublicProfile; counts: SignalCounts; mobile: boolean }) {
   const stats = [
-    { k: "signed blocks", v: String(signedBlocks) },
+    { k: "device-signed", v: `${counts.deviceSigned}/${counts.media}` },
+    { k: "btc-anchored", v: `${counts.anchored}/${counts.media}` },
     { k: "trust level", v: `L${trustOrdinal(profile.trust_level)}` },
-    { k: "registered", v: yearOf(profile.created_at) },
-    { k: "blocks on record", v: String(profile.blocks.length) },
+    { k: "blocks on record", v: String(counts.blocks) },
   ];
   return (
     <div style={{ display: "flex", flexWrap: m ? "wrap" : "nowrap", borderTop: `1px solid ${GR_BORDER}`, borderBottom: `1px solid ${GR_BORDER}` }}>
@@ -340,10 +348,49 @@ function FactsStrip({ profile, mobile: m }: { profile: PublicProfile; mobile: bo
 // there's no detail modal to open. Not forced to aspect-ratio 1 like the
 // owner's ledger — descriptions here have no hover/modal to expand into, so
 // tile height flexes to fit the real text instead of clipping it. =====
-function StatementTilePublic({ block, index, mobile: m }: { block: PublicBlock; index: number; mobile: boolean }) {
+// ===== Per-media proof rows (3.28) — one mono line per media row under the
+// tile: hash, the device-signature seal when the api verified one, the BTC
+// block, and the .ots download the api emitted for it (never built here). =====
+function MediaProofRows({ block, ots }: { block: PublicBlock; ots: OtsByMediaUrl }) {
+  if (block.media.length === 0) return null;
+  return (
+    <div style={{ borderTop: "1px solid #F1EDF9" }}>
+      {block.media.map((mm, i) => {
+        const signed = mm.device_signature_verified === true;
+        const otsUrl = mm.media_url ? ots[mm.media_url] : undefined;
+        return (
+          <div
+            key={i}
+            style={{
+              display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px 10px", padding: "7px 13px",
+              borderTop: i > 0 ? "1px solid #F6F3FB" : "none", fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_MUTED,
+            }}
+          >
+            <span style={{ color: GR_BODY }}>{shortHash(mm.content_hash)}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: signed ? GR_PRIMARY : GR_MUTED }}>
+              <SealGlyph kind="device" verified={signed} size={7} />
+              {signed ? "device-signed" : mm.device_upload ? "device upload · no signature" : "not device-signed"}
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: mm.bitcoin_confirmed ? GR_ORANGE : GR_MUTED }}>
+              <SealGlyph kind="btc" verified={mm.bitcoin_confirmed} size={6} />
+              {mm.bitcoin_confirmed ? `btc #${mm.bitcoin_block?.toLocaleString() ?? "?"}` : "btc pending"}
+            </span>
+            {otsUrl && (
+              <a href={otsUrl} download rel="noopener" style={{ marginLeft: "auto", color: GR_PRIMARY, textDecoration: "none", fontWeight: 600 }}>
+                .ots proof ↓
+              </a>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function StatementTilePublic({ block, index, ots, mobile: m }: { block: PublicBlock; index: number; ots: OtsByMediaUrl; mobile: boolean }) {
   const [imgError, setImgError] = useState(false);
   const kind = blockKindOf(block);
-  const marks = blockMarksOf(block);
+  const marks = blockMarksFor(block);
   const dark = kind === "VIDEO";
   const dateLabel = formatTileDate(block.media[0]?.captured_at ?? null);
   const btcBlock = block.media.find((mm) => mm.bitcoin_block)?.bitcoin_block ?? null;
@@ -393,13 +440,15 @@ function StatementTilePublic({ block, index, mobile: m }: { block: PublicBlock; 
         )}
         <div style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_MUTED, marginTop: 8 }}>
           {dateLabel}{btcBlock ? ` · BTC #${btcBlock.toLocaleString()}` : ""}
+          {block.media.length > 1 ? ` · ${block.media.length} media` : ""}
         </div>
       </div>
+      <MediaProofRows block={block} ots={ots} />
     </div>
   );
 }
 
-function StatementLedgerPublic({ profile, mobile: m }: { profile: PublicProfile; mobile: boolean }) {
+function StatementLedgerPublic({ profile, ots, mobile: m }: { profile: PublicProfile; ots: OtsByMediaUrl; mobile: boolean }) {
   if (profile.blocks.length === 0) {
     return (
       <div style={{ padding: "40px 34px", textAlign: "center", color: GR_MUTED, fontSize: 13.5 }}>
@@ -410,7 +459,7 @@ function StatementLedgerPublic({ profile, mobile: m }: { profile: PublicProfile;
   return (
     <div style={{ display: "grid", gridTemplateColumns: m ? "1fr" : "repeat(2,1fr)", gap: 10, padding: m ? "0 16px 18px" : "0 34px 34px" }}>
       {profile.blocks.map((b, i) => (
-        <StatementTilePublic key={i} block={b} index={i} mobile={m} />
+        <StatementTilePublic key={i} block={b} index={i} ots={ots} mobile={m} />
       ))}
     </div>
   );
@@ -422,11 +471,18 @@ function StatementLedgerPublic({ profile, mobile: m }: { profile: PublicProfile;
 // either open the block detail modal (doesn't exist on this payload) or are
 // already-documented stubs with no real channel — neither belongs on a
 // public page real visitors and agents rely on. =====
-function TrustFooter({ profile, mobile: m }: { profile: PublicProfile; mobile: boolean }) {
+// 3.28: the old "Nothing on X's page is self-reported" line was not true —
+// titles and descriptions are the owner's words, and not every media row is
+// anchored or signed. The sentence now says what is checkable, with the
+// same counts as the bar above.
+function TrustFooter({ profile, counts, mobile: m }: { profile: PublicProfile; counts: SignalCounts; mobile: boolean }) {
   return (
     <div style={{ borderTop: `1px solid ${GR_BORDER}`, background: GR_RAISED, padding: m ? "20px 16px 22px" : "22px 34px 24px" }}>
       <div style={{ fontSize: 14.5, color: GR_BODY, lineHeight: 1.55, maxWidth: 620 }}>
-        Nothing on {profile.name}&rsquo;s page is self-reported. Each block on record carries its own attestation chain.
+        Titles and descriptions are written by {profile.name}. The media is what you can check:{" "}
+        {counts.media === 0
+          ? "there is none on record yet."
+          : `${counts.anchored} of ${counts.media} media ${counts.anchored === 1 ? "is" : "are"} anchored in Bitcoin (download a .ots file and check it with the OpenTimestamps client), and ${counts.deviceSigned} ${counts.deviceSigned === 1 ? "carries" : "carry"} a signature from a paired Pi CAM that TETA+PI verified.`}
       </div>
       <div style={{ fontFamily: GR_MONO_FONT, fontSize: 11, color: GR_MUTED, marginTop: 14, letterSpacing: "0.3px" }}>
         Verifiable by AI agents via MCP · mcp.tetapi.dev · teta_verify_entity
@@ -441,14 +497,36 @@ export default function PublicEntityPage() {
   const params = useParams<{ slug: string }>();
   const [profile, setProfile] = useState<PublicProfile | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const [ots, setOts] = useState<OtsByMediaUrl>({});
 
   useEffect(() => {
     if (!params?.slug) return;
-    fetch(`${API_BASE}/api/v1/businesses/by-slug/${params.slug}/public`)
+    fetch(`${API_BASE}/api/v1/businesses/by-slug/${encodeURIComponent(params.slug)}/public`)
       .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
       .then(setProfile)
       .catch(() => setNotFound(true));
   }, [params?.slug]);
+
+  // .ots links (3.28). The public payload has no media ids, so join two more
+  // public reads: /blocks gives storage_url -> media id, /proof gives media
+  // id -> ots_proof_url (only for rows the caller may fetch, 1.34c). Either
+  // failing just leaves the links off; the seals don't depend on them.
+  useEffect(() => {
+    if (!profile?.id) return;
+    const id = encodeURIComponent(profile.id);
+    const get = (path: string) => fetch(`${API_BASE}/api/v1${path}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    Promise.all([get(`/businesses/${id}/blocks`), get(`/businesses/${id}/proof`)]).then(([blocks, proof]) => {
+      const idByUrl = mediaIdsByStorageUrl(Array.isArray(blocks) ? blocks : null);
+      const urlById = otsUrlsByMediaId(proof, API_BASE);
+      const out: OtsByMediaUrl = {};
+      for (const [storageUrl, mediaId] of Object.entries(idByUrl)) {
+        if (urlById[mediaId]) out[storageUrl] = urlById[mediaId];
+      }
+      setOts(out);
+    });
+  }, [profile?.id]);
+
+  const counts = profile ? countSignals(profile.blocks) : null;
 
   return (
     <div style={{ minHeight: "100vh", background: "linear-gradient(180deg,#EEF2FC 0%,#FBFAF4 50%,#EDF1FB 100%)", color: GR_INK, fontFamily: "'Manrope','Trebuchet MS','Segoe UI',sans-serif", position: "relative" }}>
@@ -467,9 +545,9 @@ export default function PublicEntityPage() {
           <div style={{ textAlign: "center", color: GR_MUTED, fontSize: 14, paddingTop: 60 }}>Loading…</div>
         )}
 
-        {profile && (
+        {profile && counts && (
           <div style={{ background: "#fff", border: `1px solid ${GR_BORDER}` }}>
-            <AttestationBar profile={profile} mobile={m} />
+            <AttestationBar profile={profile} counts={counts} mobile={m} />
             <PreVerifiedBanner profile={profile} mobile={m} />
             <EntityIdentity profile={profile} mobile={m} />
             <TrustChips profile={profile} mobile={m} />
@@ -486,7 +564,7 @@ export default function PublicEntityPage() {
               </div>
             )}
 
-            <FactsStrip profile={profile} mobile={m} />
+            <FactsStrip profile={profile} counts={counts} mobile={m} />
 
             <div style={{ padding: m ? "18px 16px 12px" : "22px 34px 15px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
               <span style={{ fontFamily: GR_MONO_FONT, fontSize: 11, letterSpacing: "1.6px", textTransform: "uppercase", color: GR_PRIMARY }}>
@@ -494,9 +572,9 @@ export default function PublicEntityPage() {
               </span>
               <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_MUTED }}>{profile.blocks.length} on record</span>
             </div>
-            <StatementLedgerPublic profile={profile} mobile={m} />
+            <StatementLedgerPublic profile={profile} ots={ots} mobile={m} />
 
-            <TrustFooter profile={profile} mobile={m} />
+            <TrustFooter profile={profile} counts={counts} mobile={m} />
           </div>
         )}
       </div>
