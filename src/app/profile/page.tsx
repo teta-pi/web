@@ -17,8 +17,8 @@ import {
 } from "@/components/ui/VerificationIcon";
 import { useProfileStore, type ProfileView, type ProfileBlock } from "@/stores/useProfileStore";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, mediaUrl } from "@/lib/api";
-import type { DomainVerifyInstructions, PublicLegalEntity } from "@/lib/api";
+import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, mediaUrl, packApi, blockLimitOf } from "@/lib/api";
+import type { DomainVerifyInstructions, PublicLegalEntity, BlockAllowance, BlockLimitReached } from "@/lib/api";
 import type { Block, Business, EntityKind, VerificationLevel } from "@/lib/types";
 import { isPersonKind, normalizeEntityKind } from "@/lib/types";
 import {
@@ -50,6 +50,19 @@ const isServerBlock = (id: string) => !id.startsWith("block-");
 // `block-N` blocks have no row to reorder yet.
 let dragSnapshot: ProfileBlock[] | null = null;
 
+// 1.36c (6.8 QA): block writes used to fail silently — `.catch(() => {})` on
+// PATCH/DELETE, a quiet revert on reorder, and an empty list on a failed
+// load — so the owner saw a state the server didn't have. Module-level
+// helpers can't touch React state, so they announce failures on a DOM event
+// and StatementLedger renders them as a dismissible banner.
+const BLOCK_ERROR_EVENT = "teta:block-error";
+function notifyBlockError(message: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(BLOCK_ERROR_EVENT, { detail: message }));
+}
+function blockErrorText(err: unknown, what: string): string {
+  return err instanceof Error && err.message ? `${what}: ${err.message}` : what;
+}
+
 // Persist the current block order to the backend. Sends only server-side block
 // ids (the endpoint assigns each its array index as `order`); on failure the
 // pre-drag order is restored so the UI never lies about what was saved.
@@ -62,7 +75,10 @@ function persistBlockOrder(token: string | null) {
   if (!changed) return;
   const ids = after.map((b) => b.id).filter(isServerBlock);
   if (!token || ids.length < 2) return;
-  blockApi.reorder(ids, token).catch(() => useProfileStore.getState().setBlocks(snapshot));
+  blockApi.reorder(ids, token).catch((err) => {
+    useProfileStore.getState().setBlocks(snapshot);
+    notifyBlockError(blockErrorText(err, "Couldn't save the new order — it was put back"));
+  });
 }
 
 // Debounced per-block PATCH. Flushes the latest title/desc from the store so
@@ -77,7 +93,9 @@ function scheduleBlockSave(blockId: string, token: string | null) {
       blockSaveTimers.delete(blockId);
       const b = useProfileStore.getState().blocks.find((x) => x.id === blockId);
       if (!b) return;
-      blockApi.update(blockId, { title: b.title, description: b.desc }, token).catch(() => {});
+      blockApi.update(blockId, { title: b.title, description: b.desc }, token).catch((err) =>
+        notifyBlockError(blockErrorText(err, `Couldn't save "${b.title || "untitled block"}"`))
+      );
     }, 600)
   );
 }
@@ -664,6 +682,70 @@ function AddBlockTile({ onAdd, mobile: m }: { onAdd: () => void; mobile: boolean
   );
 }
 
+// ===== Block meter (1.36) =====
+// Owner-only "used / total" for the entity's block allowance (10 included +
+// any one-time packs). Re-fetched whenever the block count changes so it
+// tracks adds/deletes; links to the packs page. Renders nothing until the
+// allowance is known (or for a non-owner — the endpoint 403s).
+function packsHref(businessId: string): string {
+  return `/profile/packs?entity=${encodeURIComponent(businessId)}`;
+}
+
+function BlockMeter({ businessId, count }: { businessId: string | null; count: number }) {
+  const store = useProfileStore();
+  const sharedToken = useAuthStore((s) => s.token);
+  const token = sharedToken ?? store.authToken ?? (typeof window !== "undefined" ? localStorage.getItem("auth_token") : null);
+  const [a, setA] = useState<BlockAllowance | null>(null);
+
+  useEffect(() => {
+    if (!businessId || !token) { setA(null); return; }
+    let live = true;
+    packApi.allowance(businessId, token).then((r) => { if (live) setA(r); }).catch(() => { if (live) setA(null); });
+    return () => { live = false; };
+  }, [businessId, token, count]);
+
+  if (!a || !businessId) return null;
+  const pct = a.total > 0 ? Math.min(100, Math.round((a.used / a.total) * 100)) : 100;
+  const full = a.remaining <= 0;
+  return (
+    <a
+      href={packsHref(businessId)}
+      title={`${a.included} included${a.purchased ? ` + ${a.purchased} from packs` : ""}${a.refunded ? ` − ${a.refunded} refunded` : ""}`}
+      style={{ display: "inline-flex", alignItems: "center", gap: 8, textDecoration: "none", padding: "5px 10px", border: `1px solid ${full ? GR_ORANGE : GR_BORDER}`, background: "#fff" }}
+    >
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: full ? GR_ORANGE : GR_BODY, letterSpacing: "0.4px" }}>
+        {a.used} / {a.total} blocks
+      </span>
+      <span aria-hidden style={{ width: 56, height: 4, background: GR_TINT, position: "relative", display: "inline-block" }}>
+        <span style={{ position: "absolute", inset: 0, width: `${pct}%`, background: full ? GR_ORANGE : GR_PRIMARY }} />
+      </span>
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_PRIMARY }}>{full ? "get more →" : "packs"}</span>
+    </a>
+  );
+}
+
+// Shown in place of the add tile when the API answered 402 (allowance
+// reached) — previously the 402 silently fell through to a local-only block
+// that was never saved.
+function BlockLimitTile({ limit, businessId, mobile: m }: { limit: BlockLimitReached; businessId: string; mobile: boolean }) {
+  return (
+    <a
+      href={packsHref(businessId)}
+      style={{
+        aspectRatio: m ? undefined : "1", minHeight: m ? 96 : undefined, border: `1px dashed ${GR_ORANGE}`, background: GR_STRIPE,
+        display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 7,
+        textDecoration: "none", padding: 12, textAlign: "center",
+      }}
+    >
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_ORANGE, letterSpacing: "0.8px" }}>
+        {limit.used} / {limit.allowance} USED
+      </span>
+      <span style={{ fontSize: 12.5, color: GR_INK, fontWeight: 600 }}>Block allowance reached</span>
+      <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_PRIMARY }}>add a pack →</span>
+    </a>
+  );
+}
+
 // ===== Region 5: Ledger controls =====
 function LedgerControls({
   mobile: m, filter, setFilter, isEdit, businessId, entityName, total,
@@ -705,6 +787,7 @@ function LedgerControls({
         </div>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           {hint && <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_MUTED }}>{hint}</span>}
+          {isEdit && <BlockMeter businessId={businessId} count={total} />}
           {isEdit && <PiCamButton businessId={businessId} entityName={entityName} />}
         </div>
       </div>
@@ -725,6 +808,7 @@ function LedgerControls({
         {hint && <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_MUTED }}>{hint}</span>}
         {/* Connect Camera lives next to the blocks it feeds (QA #30) — moved
             here from the old EditView now that blocks are a shared region. */}
+        {isEdit && <BlockMeter businessId={businessId} count={total} />}
         {isEdit && <PiCamButton businessId={businessId} entityName={entityName} />}
       </div>
     </div>
@@ -748,18 +832,39 @@ function StatementLedger({
   const indexed = store.blocks.map((b, i) => ({ block: b, index: i }));
   const visible = filter === "ALL" ? indexed : indexed.filter(({ block }) => blockKind(block) === filter);
 
+  // 1.36: set when the API answers 402 (allowance reached) — the add tile
+  // becomes a link to the packs page instead of a local-only block. Cleared
+  // when the block count drops (a delete frees a slot).
+  const [limit, setLimit] = useState<BlockLimitReached | null>(null);
+  const blockCount = store.blocks.length;
+  useEffect(() => { setLimit((l) => (l && blockCount < l.used ? null : l)); }, [blockCount]);
+
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const on = (e: Event) => setError((e as CustomEvent<string>).detail);
+    window.addEventListener(BLOCK_ERROR_EVENT, on);
+    return () => window.removeEventListener(BLOCK_ERROR_EVENT, on);
+  }, []);
+
   // Persist the new block up front so it has a real id (needed for media upload).
+  // A saved entity never gets a local-only "phantom" block any more: 402 →
+  // the limit tile, any other failure → the error banner, nothing added.
+  // Local drafts remain only for the not-yet-saved onboarding state (no
+  // businessId/token), where there is no server to write to yet.
   const handleAddBlock = async () => {
     if (store.businessId && token) {
+      setError(null);
       try {
         const created = await blockApi.add(store.businessId, "", undefined, token, store.blocks.length);
         const mapped = mapServerBlock(created);
         store.addBlock(mapped);
         setEditingBlockId(mapped.id);
-        return;
-      } catch {
-        // fall through to a local-only block if the API is unreachable
+      } catch (err) {
+        const over = blockLimitOf(err);
+        if (over) setLimit(over);
+        else setError(blockErrorText(err, "Couldn't add a block"));
       }
+      return;
     }
     store.addBlock();
     const blocks = useProfileStore.getState().blocks;
@@ -769,6 +874,12 @@ function StatementLedger({
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: m ? "repeat(2,1fr)" : "repeat(4,1fr)", gap: 10, padding: m ? "0 16px 18px" : "0 34px 34px" }}>
+      {error && (
+        <div role="alert" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 14px", border: `1px solid ${GR_ORANGE}`, background: "#fff", fontSize: 13, color: GR_ORANGE }}>
+          <span>{error}</span>
+          <span onClick={() => setError(null)} style={{ cursor: "pointer", fontFamily: GR_MONO_FONT, fontSize: 12, color: GR_MUTED }} aria-label="Dismiss">✕</span>
+        </div>
+      )}
       {visible.map(({ block, index }) => (
         <StatementTile
           key={block.id}
@@ -779,7 +890,9 @@ function StatementLedger({
           mobile={m}
         />
       ))}
-      {isEdit && <AddBlockTile onAdd={handleAddBlock} mobile={m} />}
+      {isEdit && (limit && store.businessId
+        ? <BlockLimitTile limit={limit} businessId={store.businessId} mobile={m} />
+        : <AddBlockTile onAdd={handleAddBlock} mobile={m} />)}
       {!isEdit && visible.length === 0 && (
         <div style={{ gridColumn: "1 / -1", padding: "40px 0", textAlign: "center", color: GR_MUTED, fontSize: 13.5 }}>
           No statements yet.
@@ -903,7 +1016,12 @@ export default function ProfilePage() {
     (async () => {
       const [biz, blocks] = await Promise.all([
         businessApi.get(businessId, ownerToken).catch(() => null),
-        blockApi.list(businessId, ownerToken).catch(() => [] as Block[]),
+        blockApi.list(businessId, ownerToken).catch((err) => {
+          // Still render (empty), but say so — an empty grid must not look
+          // like "you have no blocks" when the load actually failed.
+          notifyBlockError(blockErrorText(err, "Couldn't load your blocks — reload to try again"));
+          return [] as Block[];
+        }),
       ]);
       if (cancelled) return;
       if (biz) {
@@ -1826,6 +1944,7 @@ function BlockEditPanel({
   const sharedToken = useAuthStore((s) => s.token);
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState(false);
   const token = sharedToken ?? store.authToken ?? (typeof window !== "undefined" ? localStorage.getItem("auth_token") : null);
 
   const handleFileUpload = useCallback(
@@ -1873,10 +1992,24 @@ function BlockEditPanel({
 
   if (!block) return null;
 
-  const removeBlock = () => {
+  // 1.36c: delete on the server FIRST and only then drop it from the grid.
+  // Previously the DELETE's failure was swallowed, so the block vanished here
+  // but stayed on the server (still counted against the allowance and back
+  // on the next reload).
+  const removeBlock = async () => {
+    if (removing) return;
     clearTimeout(blockSaveTimers.get(block.id));
     blockSaveTimers.delete(block.id);
-    if (isServerBlock(block.id) && token) blockApi.delete(block.id, token).catch(() => {});
+    if (isServerBlock(block.id) && token) {
+      setRemoving(true);
+      try {
+        await blockApi.delete(block.id, token);
+      } catch (err) {
+        setUploadError(blockErrorText(err, "Couldn't delete this block"));
+        setRemoving(false);
+        return;
+      }
+    }
     store.removeBlock(block.id);
     onClose();
   };
@@ -1888,8 +2021,8 @@ function BlockEditPanel({
           Editing block
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <span onClick={removeBlock} style={{ fontSize: 12.5, color: GR_MUTED, cursor: "pointer" }}>
-            Remove
+          <span onClick={removeBlock} style={{ fontSize: 12.5, color: GR_MUTED, cursor: removing ? "default" : "pointer" }}>
+            {removing ? "Removing…" : "Remove"}
           </span>
           <span onClick={onClose} style={{ fontSize: 12.5, color: GR_PRIMARY, fontWeight: 600, cursor: "pointer" }}>
             Done
