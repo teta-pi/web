@@ -18,6 +18,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { searchApi, blockApi, mediaUrl } from "@/lib/api";
 import type { SearchResult } from "@/lib/types";
 import { ENTITY_TYPE_LABEL } from "@/lib/types";
+import { trustLabel, trustOrdinal } from "@/lib/trust";
 import AppHeader, { APP_HEADER_H } from "@/components/AppHeader";
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { ProfileBlock } from "@/stores/useProfileStore";
@@ -81,23 +82,31 @@ function buildAnswer(hasRegistry: boolean, blocks: ProfileBlock[]): string {
 // a feature that doesn't exist in this codebase — L0 claimed entities are
 // not that, they're the spec's own "declaration-only records" which the
 // ranking rule says outrank nothing but must still render).
-function trustBadge(marks: EntityMark[]): { label: string; color: string; dashed: boolean } {
-  if (marks.length === 3) return { label: "L3 media-backed", color: GR_PRIMARY, dashed: false };
-  if (marks.length === 2) return { label: "L2 partial chain", color: GR_ORANGE, dashed: false };
-  if (marks.length === 1) return { label: "L1 declared only", color: GR_MUTED, dashed: false };
-  return { label: "L0 no attestation on record", color: GR_MUTED, dashed: true };
+//
+// 1.38: the level and the marks come from the api (`verification_level` and
+// `badges`, both from api/app/services/trust_level.py) — this page used to
+// count marks itself (L0–L3 by mark count, `registry_data` present = registry)
+// and disagreed with /e (L0–L6) and with the badge. Same L{n} as /e now.
+function trustBadge(level: string): { label: string; color: string; dashed: boolean } {
+  const n = trustOrdinal(level);
+  const color = n >= trustOrdinal("full") ? GR_PRIMARY : n >= trustOrdinal("partial") ? GR_ORANGE : GR_MUTED;
+  return { label: trustLabel(level), color, dashed: n === 0 };
 }
 
 function buildRow(result: SearchResult, rawBlocks: ProfileBlock[]): ResultRowData {
-  const hasRegistry = !!result.registry_data;
+  // 1.38: the registry mark is the api's fact (`badges`), not `registry_data`
+  // presence — registry_data survives on fuzzy false-positive matches that the
+  // api no longer counts. Level + label are the api's verification_level.
+  const hasRegistry = !!result.badges?.includes("registry");
   // 3.28: the media seal is the real device signature, not c2pa (gated, S-26).
+  // Per-media evidence marks, not a level.
   const sig = profileSignalCounts(rawBlocks);
   const marks: EntityMark[] = [
     ...(hasRegistry ? (["registry"] as const) : []),
     ...(sig.deviceSigned > 0 ? (["device"] as const) : []),
     ...(sig.anchored > 0 ? (["btc"] as const) : []),
   ];
-  const badge = trustBadge(marks);
+  const badge = trustBadge(result.verification_level);
   return {
     result, blocks: rawBlocks, marks,
     trustLabel: badge.label, trustColor: badge.color, trustDashed: badge.dashed,
@@ -540,7 +549,9 @@ function SearchPageInner() {
         // engagement/payment (design spec's ranking rule) — sorted once here
         // so both rendering and the default-expand pick below agree on order.
         const sorted = [...built].sort(
-          (a, b) => b.marks.length - a.marks.length || b.result.relevance_score - a.result.relevance_score
+          (a, b) =>
+            trustOrdinal(b.result.verification_level) - trustOrdinal(a.result.verification_level) ||
+            b.result.relevance_score - a.result.relevance_score
         );
         setRows(sorted);
         // First result expanded by default, matching the design spec —
@@ -568,17 +579,20 @@ function SearchPageInner() {
   // (there's nothing weaker than "declared only" worth a dedicated filter).
   const all = rows ?? [];
 
-  const visible = all.filter((r) =>
-    trust === "ALL" ? true :
-    trust === "FULL" ? r.marks.length === 3 :
-    trust === "PARTIAL" ? r.marks.length === 2 :
-    r.marks.length === 1
-  );
+  // Tabs bucket the api's level (1.38): full chain = full/live, partial
+  // chain = partial, declared only = registry/email/domain.
+  const bucket = (r: ResultRowData): TrustFilter | null => {
+    const n = trustOrdinal(r.result.verification_level);
+    if (n >= trustOrdinal("full")) return "FULL";
+    if (n === trustOrdinal("partial")) return "PARTIAL";
+    return n > 0 ? "DECLARED" : null;
+  };
+  const visible = all.filter((r) => trust === "ALL" || bucket(r) === trust);
   const counts: Record<TrustFilter, number> = {
     ALL: all.length,
-    FULL: all.filter((r) => r.marks.length === 3).length,
-    PARTIAL: all.filter((r) => r.marks.length === 2).length,
-    DECLARED: all.filter((r) => r.marks.length === 1).length,
+    FULL: all.filter((r) => bucket(r) === "FULL").length,
+    PARTIAL: all.filter((r) => bucket(r) === "PARTIAL").length,
+    DECLARED: all.filter((r) => bucket(r) === "DECLARED").length,
   };
   const blockCount = visible.reduce((n, r) => n + r.blocks.length, 0);
 
