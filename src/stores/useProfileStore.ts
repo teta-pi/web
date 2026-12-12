@@ -15,6 +15,7 @@ export interface BlockMedia {
   storage_url?: string;
   original_hash?: string | null;
   c2pa_verified?: boolean;
+  device_signature_verified?: boolean;
   bitcoin_confirmed?: boolean;
   bitcoin_block?: number | null;
   // The server's actual media kind — distinct from `source` above, which is
@@ -31,6 +32,11 @@ export interface ProfileBlock {
   desc: string;
   media: BlockMedia | null;
   createdAt?: string;
+  // Signals of EVERY media row on the block (3.28), not just the first one
+  // `media` holds — a "Pi CAM Captures" block carries many captures and only
+  // some are device-signed. Set by mapServerBlock; absent on blocks built
+  // locally in the editor, where `media` is the only row.
+  allMedia?: Array<{ device_signature_verified?: boolean; bitcoin_confirmed: boolean }>;
 }
 
 export type ProfileEntityKind = EntityKind;

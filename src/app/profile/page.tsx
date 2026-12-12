@@ -27,6 +27,8 @@ import {
   mapServerBlock, blockKind, blockMarks, blockHashLabel, blockMediaLabel, formatTileDate,
   SealGlyph, BlockDetailModal, type LedgerKind, type SealKind,
 } from "@/components/GridOfRecord";
+// 3.28: one source for every signed/anchored count on this page.
+import { profileSignalCounts } from "@/components/GridOfRecord";
 
 // Public entity pages live on the app subdomain. Shared links are always the
 // production URL — a localhost link would be useless to whoever receives it.
@@ -126,13 +128,13 @@ function formatRecheckTs(iso: string | null): string {
 // video|photo|file) and no per-block registry association — both spec
 // concepts (filter chips include "audio"; a seal can include "registry")
 // don't map onto real data, so KIND drops audio in favor of the real "file"
-// bucket, and per-block marks are c2pa/btc only (see docs/changelog.md).
+// bucket, and per-block marks are device/btc only (see docs/changelog.md).
 // blockKind/blockMarks/blockHashLabel/blockMediaLabel/SealGlyph now live in
 // @/components/GridOfRecord, shared with the search results page (3.16b).
 type LedgerFilter = "ALL" | LedgerKind;
 
 // ===== Region 2: Attestation bar =====
-// Full-width bar above identity — three seals (registry/c2pa/btc) derived
+// Full-width bar above identity — three seals (registry/device/btc) derived
 // from the entity's real registry/block data, never hardcoded, plus a status
 // cell with the pulsing re-check dot. Region 2 is entirely new (no 3.13
 // equivalent); it supersedes the inline "✓ Verified in registry" status row
@@ -224,12 +226,15 @@ function AttestationBar({ mobile: m, updatedAt }: { mobile: boolean; updatedAt: 
     ? { key: "registry", kind: "registry", token: "registry:pending", detail: "check in progress", state: "pending", verified: false }
     : { key: "registry", kind: "registry", token: "registry:unverified", detail: "not yet checked", state: "unverified", verified: false };
 
-  const signed = store.blocks.filter((b) => b.media?.c2pa_verified).length;
-  const c2paCell: AttestationCell = {
-    key: "c2pa", kind: "c2pa",
-    token: signed > 0 ? "c2pa:verified" : "c2pa:unverified",
-    detail: total > 0 ? `${signed} of ${total} blocks signed` : "no blocks yet",
-    state: signed > 0 ? "verified" : "unverified",
+  // 3.28: the device-signature cell replaced c2pa (gated off, S-26 / 3.26).
+  // Counted per media row, same helper and same wording as /e/[slug].
+  const counts = profileSignalCounts(store.blocks);
+  const signed = counts.deviceSigned;
+  const deviceCell: AttestationCell = {
+    key: "device", kind: "device",
+    token: signed > 0 ? "device:signed" : "device:unsigned",
+    detail: counts.media > 0 ? `${signed} of ${counts.media} media device-signed` : "no media yet",
+    state: signed > 0 ? "verified" : "none",
     verified: signed > 0,
   };
 
@@ -245,7 +250,7 @@ function AttestationBar({ mobile: m, updatedAt }: { mobile: boolean; updatedAt: 
     verified: btcBlocks.length > 0,
   };
 
-  const cells = [registryCell, c2paCell, btcCell];
+  const cells = [registryCell, deviceCell, btcCell];
 
   return (
     <div style={{ display: "flex", flexDirection: m ? "column" : "row", alignItems: "stretch", borderBottom: `1px solid ${GR_BORDER}`, background: GR_RAISED }}>
@@ -459,10 +464,12 @@ function FactsStrip({
   mobile: boolean; verificationLevel: VerificationLevel | null; createdAt: string | null;
 }) {
   const store = useProfileStore();
-  const signedBlocks = store.blocks.filter((b) => b.media?.c2pa_verified || b.media?.bitcoin_confirmed).length;
+  // 3.28: "signed blocks" really counted BTC-confirmed blocks; say what is
+  // counted, from the same helper as the attestation bar.
+  const counts = profileSignalCounts(store.blocks);
   const registeredYear = store.registryData?.since ? yearOf(store.registryData.since) : yearOf(createdAt);
   const stats = [
-    { k: "signed blocks", v: String(signedBlocks) },
+    { k: "device-signed", v: `${counts.deviceSigned}/${counts.media}` },
     { k: "trust level", v: `L${trustOrdinal(verificationLevel)}` },
     { k: "registered", v: registeredYear },
     { k: "agent lookups / 30d", v: "—" },
@@ -518,7 +525,7 @@ function StatementTile({
   const mediaLabel = blockMediaLabel(kind);
   const mediaLabelColor = dark ? GR_LILAC : GR_MUTED;
 
-  // Real per-block marks max out at 2 (c2pa + btc — no per-block registry
+  // Real per-block marks max out at 2 (device + btc — no per-block registry
   // association exists), so "full chain" here means both, not three.
   const sealState = marks.length === 2 ? "full chain" : marks.length === 1 ? "partial" : "unsigned";
   const sealColor = marks.length === 2 ? GR_PRIMARY : marks.length === 1 ? GR_ORANGE : GR_MUTED;
@@ -1850,6 +1857,7 @@ function BlockEditPanel({
           storage_url: uploaded?.storage_url,
           original_hash: uploaded?.original_hash,
           c2pa_verified: uploaded?.c2pa_verified,
+          device_signature_verified: uploaded?.device_signature_verified,
           bitcoin_confirmed: uploaded?.bitcoin_confirmed,
           bitcoin_block: uploaded?.bitcoin_block,
           type: uploaded?.type,
@@ -1951,15 +1959,15 @@ function MediaDisplay({
   const resolvedUrl = media.storage_url ? mediaUrl(media.storage_url) : null;
   const statusLabel = media.bitcoin_confirmed
     ? "✓ Timestamped on Bitcoin"
-    : media.c2pa_verified
-    ? "✓ Authentic — C2PA signed"
+    : media.device_signature_verified
+    ? "✓ Signed by your paired Pi CAM"
     : resolvedUrl
     ? "Uploaded — pending Bitcoin timestamp"
     : "Uploaded";
   const hash = isDone
     ? [
         media.original_hash ? `#sha256:${media.original_hash.slice(0, 16)}…` : null,
-        media.c2pa_verified ? "c2pa:verified" : null,
+        media.device_signature_verified ? "device:signed" : null,
         media.bitcoin_confirmed ? "btc:ts:confirmed" : resolvedUrl ? "btc:ts:pending" : null,
       ]
         .filter(Boolean)
@@ -2465,7 +2473,8 @@ function VisitorView({ mobile: m, onVerifyAll }: { mobile: boolean; onVerifyAll:
       }}
     >
       <div style={{ fontSize: 14.5, color: GR_BODY, lineHeight: 1.55, maxWidth: 620 }}>
-        Nothing on {name}&rsquo;s page is self-reported. Each square carries its own signature chain — open one to check it yourself.
+        {/* 3.28: titles and descriptions ARE self-reported; say what is checkable instead. */}
+        Titles and descriptions are {name}&rsquo;s own words. Each square&rsquo;s media carries its own record — a SHA-256 hash, a Bitcoin timestamp once anchored, a Pi CAM signature when captured on a paired device. Open one to check it.
       </div>
       <div style={{ display: "flex", gap: 12, flexShrink: 0 }}>
         <span
@@ -2521,9 +2530,9 @@ function AgentView({
   const registryState = store.registryStatus ?? "unverified";
   const registryVerified = store.registryStatus === "verified";
 
-  const signed = store.blocks.filter((b) => b.media?.c2pa_verified).length;
-  const c2paValue = total > 0 ? `${signed} of ${total} blocks signed` : "no blocks yet";
-  const c2paVerified = signed > 0;
+  const counts = profileSignalCounts(store.blocks);
+  const deviceValue = counts.media > 0 ? `${counts.deviceSigned} of ${counts.media} media signed` : "no media yet";
+  const deviceVerified = counts.deviceSigned > 0;
 
   const btcBlocks = store.blocks.filter((b) => b.media?.bitcoin_confirmed);
   const latestBtc = btcBlocks.find((b) => b.media?.bitcoin_block)?.media?.bitcoin_block ?? null;
@@ -2545,7 +2554,7 @@ function AgentView({
   const rows: Array<{ key: string; value: string; state: string | null; verified: boolean }> = [
     { key: "entity", value: slug || store.companyName || "—", state: null, verified: false },
     { key: "registry", value: registryValue, state: registryState, verified: registryVerified },
-    { key: "c2pa", value: c2paValue, state: c2paVerified ? "verified" : "unverified", verified: c2paVerified },
+    { key: "device_sig", value: deviceValue, state: deviceVerified ? "verified" : "none", verified: deviceVerified },
     { key: "btc_ts", value: btcValue, state: btcVerified ? "confirmed" : "unconfirmed", verified: btcVerified },
     { key: "blocks", value: total > 0 ? `${total}${kindSummary ? `  [${kindSummary}]` : ""}` : "0", state: null, verified: false },
     { key: "trust", value: `level ${trustOrdinal(verificationLevel)} — ${verificationLevel ?? "none"}`, state: null, verified: false },
