@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import SiteFooter from "@/components/SiteFooter";
 
 export const metadata: Metadata = {
   title: "TETA+PI — Trust Infrastructure for Digital Entities",
@@ -28,6 +29,7 @@ export default function RootLayout({
         </div>
         {/* Offset for the fixed banner above so it never overlaps page content. */}
         <div className="tp-content-offset">{children}</div>
+        <SiteFooter />
         <script
           data-goatcounter="https://stats.tetapi.dev/count"
           async

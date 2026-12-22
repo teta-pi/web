@@ -226,3 +226,20 @@ a {
     padding: 8px 20px;
   }
 }
+
+/* Site-wide footer credit (SiteFooter, root layout). Small and muted, on the
+   page background under each page's own content. */
+.tp-site-footer {
+  padding: 20px 16px 28px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.tp-site-footer a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tp-site-footer a:hover {
+  color: var(--indigo);
+}
