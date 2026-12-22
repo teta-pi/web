@@ -27,8 +27,10 @@ jobs:
         with:
           node-version: "22"
 
+      # 3.32: npm ci installs the committed lock (no fresh resolve), so the
+      # audit checks the same tree deploy builds.
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Run npm audit
         run: npm audit --omit=dev --audit-level=high
