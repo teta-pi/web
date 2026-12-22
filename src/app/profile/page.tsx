@@ -19,6 +19,7 @@ import { useProfileStore, type ProfileView, type ProfileBlock } from "@/stores/u
 import { useAuthStore } from "@/stores/useAuthStore";
 import { devices, authApi, blockApi, businessApi, verifyApi, publicProfileApi, mediaUrl, packApi, blockLimitOf } from "@/lib/api";
 import type { DomainVerifyInstructions, PublicLegalEntity, BlockAllowance, BlockLimitReached } from "@/lib/api";
+import { publicEntityAddress } from "@/lib/publicUrl";
 import type { Block, Business, EntityKind, VerificationLevel } from "@/lib/types";
 import { isPersonKind, normalizeEntityKind } from "@/lib/types";
 import { trustOrdinal } from "@/lib/trust";
@@ -418,7 +419,7 @@ function ProfileIdentity({ mobile: m, slug, verificationLevel }: { mobile: boole
             {nameEl}
             {slug && (
               <div style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_PRIMARY, marginTop: 7 }}>
-                tetapi.dev/{slug} · trust {trustOrdinal(verificationLevel)}
+                {publicEntityAddress(slug)} · trust {trustOrdinal(verificationLevel)}
               </div>
             )}
           </div>
@@ -450,7 +451,7 @@ function ProfileIdentity({ mobile: m, slug, verificationLevel }: { mobile: boole
           {nameEl}
           {slug && (
             <span style={{ fontFamily: GR_MONO_FONT, fontSize: 11.5, color: GR_PRIMARY, border: `1px solid ${GR_LILAC}`, padding: "3px 8px" }}>
-              tetapi.dev/{slug}
+              {publicEntityAddress(slug)}
             </span>
           )}
         </div>

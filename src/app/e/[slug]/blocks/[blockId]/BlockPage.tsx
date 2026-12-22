@@ -42,7 +42,7 @@ interface PublicBlockMedia {
   uploaded_at: string;
 }
 
-interface PublicBlock {
+export interface PublicBlock {
   id: string;
   business_id: string;
   title: string;
@@ -54,19 +54,21 @@ interface PublicBlock {
   created_at: string;
 }
 
-export default function PublicBlockPage() {
+// initialBlock: read server-side by page.tsx (3.29); null when that read
+// failed, and then this page fetches the block itself as before.
+export default function PublicBlockPage({ initialBlock = null }: { initialBlock?: PublicBlock | null }) {
   const params = useParams<{ slug: string; blockId: string }>();
-  const [block, setBlock] = useState<PublicBlock | null>(null);
+  const [block, setBlock] = useState<PublicBlock | null>(initialBlock);
   const [notFound, setNotFound] = useState(false);
   const [ots, setOts] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (!params?.blockId) return;
+    if (!params?.blockId || initialBlock) return;
     fetch(`${API_BASE}/api/v1/blocks/${encodeURIComponent(params.blockId)}`)
       .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
       .then(setBlock)
       .catch(() => setNotFound(true));
-  }, [params?.blockId]);
+  }, [params?.blockId, initialBlock]);
 
   // .ots links come only from the api's own /proof (3.28); a failed read
   // just leaves them off.

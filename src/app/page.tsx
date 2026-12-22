@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import AppHeader from "@/components/AppHeader";
+import { statsApi } from "@/lib/api";
+import { evidenceCountsText, parsePublicStats } from "@/lib/publicStats";
 
 // ===== "Grid of Record" design tokens (3.16, docs/design/search-home-results) =====
 // Same palette as the profile redesign (3.15) — kept as a local copy since
@@ -28,13 +30,23 @@ function useViewport() {
   return vw;
 }
 
-// No public "how many entities / blocks exist" endpoint exists yet (checked
-// lib/api.ts and docs/api.md — only /claim/stats and require_admin-gated
-// /admin/stats exist). Renders "—" rather than a fabricated number, same
-// choice as the profile facts strip's "agent lookups / 30d" (3.15a) — see
-// docs/known-issues.md.
-function useEvidenceCounts() {
-  return { entities: null as number | null, blocks: null as number | null };
+// 3.29 (6.8 QA #11): real totals from the api's public GET /stats/public
+// (only what anonymous users can see, the /search rule; cached 60 s there).
+// null until it answers, and null for good on any error or odd shape — the
+// page then hides the counters instead of showing "—".
+function useEvidenceCounts(): string | null {
+  const [text, setText] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    statsApi.publicCounts()
+      .then((raw) => {
+        const stats = parsePublicStats(raw);
+        if (live) setText(stats ? evidenceCountsText(stats) : null);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+  return text;
 }
 
 export default function HomePage() {
@@ -116,13 +128,12 @@ export default function HomePage() {
               {m ? (
                 <div style={{ fontFamily: GR_MONO_FONT, fontSize: 10, color: GR_MUTED, marginTop: 12, lineHeight: 1.6 }}>
                   signed evidence only
-                  <br />
-                  {counts.entities ?? "—"} entities · {counts.blocks ?? "—"} blocks
+                  {counts && (<><br />{counts}</>)}
                 </div>
               ) : (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 20, marginTop: 14 }}>
                   <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_MUTED, letterSpacing: "0.3px" }}>
-                    signed evidence only · {counts.entities ?? "—"} entities · {counts.blocks ?? "—"} blocks
+                    signed evidence only{counts && ` · ${counts}`}
                   </span>
                   <Link href="/search" style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, letterSpacing: "0.3px" }}>
                     example result set →

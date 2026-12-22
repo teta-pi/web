@@ -750,3 +750,10 @@ export const claimFlowApi = {
   optOut: (id: string, token: string): Promise<{ status: string }> =>
     request(`/businesses/${id}/opt-out?token=${encodeURIComponent(token)}`, { method: "POST" }),
 };
+
+// 3.29 (6.8 QA #11): public totals for the home page, `GET /stats/public`.
+// Counts only what an anonymous caller can already see (the /search rule),
+// cached 60 s by the api. Validate with parsePublicStats (lib/publicStats.ts).
+export const statsApi = {
+  publicCounts: (): Promise<unknown> => request("/stats/public"),
+};

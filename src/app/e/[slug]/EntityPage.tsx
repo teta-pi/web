@@ -15,6 +15,7 @@ import {
   type SignalCounts,
 } from "@/lib/proofSignals";
 import { trustOrdinal } from "@/lib/trust";
+import { publicEntityAddress } from "@/lib/publicUrl";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -37,7 +38,7 @@ function useViewport() {
   return vw;
 }
 
-interface PublicProfile {
+export interface PublicProfile {
   id: string;
   name: string;
   slug: string;
@@ -242,7 +243,7 @@ function EntityIdentity({ profile, mobile: m }: { profile: PublicProfile; mobile
           <div style={{ flex: 1, minWidth: 0 }}>
             <h1 style={{ fontSize: 20, fontWeight: 700, letterSpacing: "-0.5px", margin: 0, lineHeight: 1.1, color: GR_INK }}>{profile.name}</h1>
             <div style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_PRIMARY, marginTop: 7 }}>
-              tetapi.dev/{profile.slug} · trust {trustOrdinal(profile.trust_level)}
+              {publicEntityAddress(profile.slug)} · trust {trustOrdinal(profile.trust_level)}
             </div>
           </div>
         )}
@@ -253,7 +254,7 @@ function EntityIdentity({ profile, mobile: m }: { profile: PublicProfile; mobile
           <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
             <h1 style={{ fontSize: 34, fontWeight: 700, letterSpacing: "-1.1px", margin: 0, lineHeight: 1.1, color: GR_INK }}>{profile.name}</h1>
             <span style={{ fontFamily: GR_MONO_FONT, fontSize: 11.5, color: GR_PRIMARY, border: `1px solid ${GR_LILAC}`, padding: "3px 8px" }}>
-              tetapi.dev/{profile.slug}
+              {publicEntityAddress(profile.slug)}
             </span>
             {profile.country && (
               <span style={{ fontFamily: GR_MONO_FONT, fontSize: 11, color: GR_BODY, border: `1px solid ${GR_BORDER}`, padding: "3px 8px" }}>
@@ -487,21 +488,24 @@ function TrustFooter({ profile, counts, mobile: m }: { profile: PublicProfile; c
   );
 }
 
-export default function PublicEntityPage() {
+// initialProfile: read server-side by page.tsx (3.29). When it is there the
+// browser doesn't fetch the profile again; when the server read failed
+// (timeout, 5xx) it is null and this page fetches as it always did.
+export default function PublicEntityPage({ initialProfile = null }: { initialProfile?: PublicProfile | null }) {
   const vw = useViewport();
   const m = vw < 640;
   const params = useParams<{ slug: string }>();
-  const [profile, setProfile] = useState<PublicProfile | null>(null);
+  const [profile, setProfile] = useState<PublicProfile | null>(initialProfile);
   const [notFound, setNotFound] = useState(false);
   const [ots, setOts] = useState<OtsByMediaUrl>({});
 
   useEffect(() => {
-    if (!params?.slug) return;
+    if (!params?.slug || initialProfile) return;
     fetch(`${API_BASE}/api/v1/businesses/by-slug/${encodeURIComponent(params.slug)}/public`)
       .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
       .then(setProfile)
       .catch(() => setNotFound(true));
-  }, [params?.slug]);
+  }, [params?.slug, initialProfile]);
 
   // .ots links (3.28). The public payload has no media ids, so join two more
   // public reads: /blocks gives storage_url -> media id, /proof gives media

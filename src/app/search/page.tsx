@@ -19,6 +19,7 @@ import { searchApi, blockApi, mediaUrl } from "@/lib/api";
 import type { SearchResult } from "@/lib/types";
 import { ENTITY_TYPE_LABEL } from "@/lib/types";
 import { trustLabel, trustOrdinal } from "@/lib/trust";
+import { publicEntityAddress } from "@/lib/publicUrl";
 import AppHeader, { APP_HEADER_H } from "@/components/AppHeader";
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { ProfileBlock } from "@/stores/useProfileStore";
@@ -349,7 +350,7 @@ function ResultRowView({
               {result.name}
             </Link>
             <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, color: GR_PRIMARY, border: `1px solid ${GR_LILAC}`, padding: "2px 7px" }}>
-              tetapi.dev/{result.slug}
+              {publicEntityAddress(result.slug)}
             </span>
             <span style={{ fontFamily: GR_MONO_FONT, fontSize: 10, letterSpacing: "1px", textTransform: "uppercase", color: GR_MUTED }}>
               {ENTITY_TYPE_LABEL[result.entity_type].toLowerCase()}
