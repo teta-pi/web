@@ -20,8 +20,11 @@ jobs:
         with:
           node-version: '20'
 
+      # 3.32: install the committed package-lock.json, so the tree that is
+      # built and shipped is the one CI audited. Standalone output bundles
+      # its own traced node_modules; the server runs no npm install.
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build Next.js (standalone)
         run: npx next build --no-lint
