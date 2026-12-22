@@ -16,6 +16,7 @@ import {
   searchApi, authApi, businessApi, claimApi, claimFlowApi, devices,
   preVerifiedConflictOf, publicProfileApi,
 } from "@/lib/api";
+import { publicEntityAddress } from "@/lib/publicUrl";
 import { useAuthStore } from "@/stores/useAuthStore";
 import DomainProofPanel from "@/components/DomainProofPanel";
 import {
@@ -791,7 +792,7 @@ function ClaimWizard() {
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
                 <span style={{ fontSize: 16, fontWeight: 600, color: GR_INK, letterSpacing: "-0.2px" }}>{name}</span>
                 <Link href={`/e/${c.slug}`} target="_blank" rel="noopener" style={{ fontFamily: GR_MONO_FONT, fontSize: 11, color: GR_PRIMARY, textDecoration: "none" }}>
-                  tetapi.dev/{c.slug} ↗
+                  {publicEntityAddress(c.slug)} ↗
                 </Link>
               </div>
               <div style={{ fontFamily: GR_MONO_FONT, fontSize: 10.5, fontWeight: 700, letterSpacing: "0.8px", textTransform: "uppercase", color: GR_MUTED, marginBottom: 10 }}>
